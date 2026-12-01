@@ -265,7 +265,12 @@ export const ContractsPage = ({
     }
   }, [isLoading]);
 
-  const contracts = hasClientSettled || liveContracts.length > 0 ? liveContracts : initialContracts;
+  // Never swap a non-empty snapshot for an empty live list: if a live read fails (e.g. one chain's
+  // RPC or config), the hook can settle with nothing, and we'd rather show slightly stale rows.
+  const contracts =
+    liveContracts.length > 0 || (hasClientSettled && initialContracts.length === 0)
+      ? liveContracts
+      : initialContracts;
 
   const [activeTab, setActiveTab] = useState<string>(TAB_LIVE);
   const [searchQuery, setSearchQuery] = useState('');

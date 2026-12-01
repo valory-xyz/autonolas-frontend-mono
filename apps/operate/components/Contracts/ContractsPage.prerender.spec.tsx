@@ -93,3 +93,27 @@ describe('ContractsPage pre-rendered snapshot', () => {
     expect(screen.getByText(/each contract in this table lists/i)).toBeInTheDocument();
   });
 });
+
+describe('ContractsPage snapshot fallback once the client settles', () => {
+  const settle = (live: StakingContract[]) => {
+    mockUseStakingContractsList.mockReturnValue({ contracts: [], isLoading: true });
+    const view = render(<ContractsPage initialContracts={SNAPSHOT} />);
+    mockUseStakingContractsList.mockReturnValue({ contracts: live, isLoading: false });
+    view.rerender(<ContractsPage initialContracts={SNAPSHOT} />);
+  };
+
+  // A failing live read (e.g. a chain missing from the wagmi config) settles with no rows; the
+  // snapshot must stay rather than blanking the table.
+  it('keeps the snapshot when the live list settles empty', () => {
+    settle([]);
+
+    expect(screen.getByText('Prerendered Contract')).toBeInTheDocument();
+  });
+
+  it('swaps to the live list when it has rows', () => {
+    settle([{ ...SNAPSHOT[0], metadata: { name: 'Live Contract', description: 'From chain.' } }]);
+
+    expect(screen.getByText('Live Contract')).toBeInTheDocument();
+    expect(screen.queryByText('Prerendered Contract')).not.toBeInTheDocument();
+  });
+});
