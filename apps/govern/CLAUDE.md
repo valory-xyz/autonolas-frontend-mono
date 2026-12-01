@@ -55,9 +55,11 @@ Staking incentives are claimed via the `Dispenser.claimStakingIncentivesBatch` c
 
 `checkActionAvailability` never throws: a failed read, or a value outside the known ranges, is `unverified`, shown as "Unable to verify availability". It is never treated as available.
 
-- `hooks/useStakingClaimAvailability.ts` — react-query wrapper (one shared query key). The open button reads it once (and on window focus); the modal polls every `AVAILABILITY_POLL_MS` so a pause that lands while it is open disables the claim.
+`readPauseReadings` reads `Dispenser.paused()`, `Dispenser.treasury()` and that Treasury's `paused()` at one block (`getBlockNumber` first, then every read with `blockNumber`), so the Treasury flag always belongs to the Treasury bound at that block. Each result carries `observed` (`seq`, assigned when the check starts, plus the block read). `isNewerObservation` orders results by block when both have one, else by start order.
+
+- `hooks/useStakingClaimAvailability.ts` — react-query wrapper (one shared query key). The open button reads it once (and on window focus); the modal polls every `AVAILABILITY_POLL_MS` so a pause that lands while it is open disables the claim. A poll's `queryFn` and `recordAvailability` (used for the pre-wallet result) both keep the newest observation, so a slow, older poll never overwrites a newer paused or unverified result.
 - `components/Donate/ClaimAvailabilityAlert.tsx` — explains why the claim is disabled (paused, with the cause; or unverified).
-- `useClaimStakingIncentivesBatch` re-reads availability as its last step before `writeContract`, after the Orbit bridge estimate, and calls `onUnavailable` instead of opening the wallet when the claim is not available. The modal writes that fresher result into the shared query and reports which batch was not sent.
+- `useClaimStakingIncentivesBatch` re-reads availability as its last step before `writeContract`, after the Orbit bridge estimate, and calls `onUnavailable` instead of opening the wallet when the claim is not available. The modal writes that fresher result into the shared query and reports which batch was not sent. Closing the modal calls `cancelPreparedClaim()` (unmounting does too): every await in the claim checks its run, so a claim still estimating or rechecking never reaches the wallet.
 - Tests: `common-util/functions/dispenser-availability.spec.ts`, `hooks/useStakingClaimAvailability.spec.tsx`, `hooks/useClaimStakingIncentivesBatch.spec.ts` (`pause handling`), `components/Donate/ClaimStakingIncentivesModal.spec.tsx`.
 
 ### Arbitrum Bridge Payload (Orbit chains)

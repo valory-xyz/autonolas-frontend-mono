@@ -4,7 +4,7 @@ import { act, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactNode } from 'react';
 
-import type { ActionAvailability } from 'common-util/functions/dispenser-availability';
+import type { ObservedAvailability } from 'common-util/functions/dispenser-availability';
 import type { StakingClaimAvailability } from 'hooks/useStakingClaimAvailability';
 
 import { ClaimStakingIncentives } from './ClaimStakingIncentives';
@@ -14,7 +14,7 @@ const NOMINEE = '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 
 // @wagmi/core ships untransformed ESM; the real read path is covered in dispenser-availability.spec.
 jest.mock('@wagmi/core', () => ({ readContract: jest.fn(), readContracts: jest.fn() }));
-let mockAvailability: StakingClaimAvailability = { status: 'available' };
+let mockAvailability: StakingClaimAvailability = { status: 'available', observed: { seq: 1 } };
 const mockUseAvailability = jest.fn();
 jest.mock('hooks/useStakingClaimAvailability', () => ({
   ...jest.requireActual('hooks/useStakingClaimAvailability'),
@@ -25,15 +25,17 @@ jest.mock('hooks/useStakingClaimAvailability', () => ({
 }));
 
 type ClaimHookProps = {
-  onUnavailable: (availability: Exclude<ActionAvailability, { status: 'available' }>) => void;
+  onUnavailable: (availability: Exclude<ObservedAvailability, { status: 'available' }>) => void;
 };
 const mockClaimIncentivesForBatch = jest.fn();
+const mockCancelPreparedClaim = jest.fn();
 let mockClaimHookProps: ClaimHookProps | undefined;
 jest.mock('hooks/useClaimStakingIncentivesBatch', () => ({
   useClaimStakingIncentivesBatch: (props: ClaimHookProps) => {
     mockClaimHookProps = props;
     return {
       claimIncentivesForBatch: mockClaimIncentivesForBatch,
+      cancelPreparedClaim: mockCancelPreparedClaim,
       isPending: false,
       isEstimating: false,
       isCheckingAvailability: false,
@@ -85,7 +87,7 @@ const claimButton = () => screen.getByRole('button', { name: /Claim Incentives|C
 describe('<ClaimStakingIncentivesModal /> pause handling', () => {
   beforeEach(() => {
     jest.clearAllMocks();
-    mockAvailability = { status: 'available' };
+    mockAvailability = { status: 'available', observed: { seq: 1 } };
     mockClaimHookProps = undefined;
   });
 
@@ -104,7 +106,11 @@ describe('<ClaimStakingIncentivesModal /> pause handling', () => {
   });
 
   it('active pause: disables the claim and explains why', () => {
-    mockAvailability = { status: 'paused', reason: 'The Dispenser has paused staking incentives.' };
+    mockAvailability = {
+      status: 'paused',
+      reason: 'The Dispenser has paused staking incentives.',
+      observed: { seq: 1 },
+    };
     renderWithClient(<ClaimStakingIncentivesModal onClose={jest.fn()} />);
 
     expect(claimButton()).toBeDisabled();
@@ -114,7 +120,11 @@ describe('<ClaimStakingIncentivesModal /> pause handling', () => {
   });
 
   it('failed read: shows "Unable to verify availability" and disables the claim', () => {
-    mockAvailability = { status: 'unverified', reason: 'the pause state could not be read' };
+    mockAvailability = {
+      status: 'unverified',
+      reason: 'the pause state could not be read',
+      observed: { seq: 1 },
+    };
     renderWithClient(<ClaimStakingIncentivesModal onClose={jest.fn()} />);
 
     expect(claimButton()).toBeDisabled();
@@ -129,7 +139,7 @@ describe('<ClaimStakingIncentivesModal /> pause handling', () => {
     );
     expect(claimButton()).toBeEnabled();
 
-    mockAvailability = { status: 'paused', reason: 'Paused mid-flow.' };
+    mockAvailability = { status: 'paused', reason: 'Paused mid-flow.', observed: { seq: 1 } };
     rerender(
       <QueryClientProvider client={client}>
         <ClaimStakingIncentivesModal onClose={jest.fn()} />
@@ -142,7 +152,11 @@ describe('<ClaimStakingIncentivesModal /> pause handling', () => {
 
   it('a pause found by the pre-wallet recheck is shared and reported', () => {
     const { client } = renderWithClient(<ClaimStakingIncentivesModal onClose={jest.fn()} />);
-    const latest = { status: 'paused', reason: 'Found just before the wallet.' } as const;
+    const latest = {
+      status: 'paused',
+      reason: 'Found just before the wallet.',
+      observed: { seq: 2 },
+    } as const;
 
     act(() => mockClaimHookProps?.onUnavailable(latest));
 
@@ -156,6 +170,39 @@ describe('<ClaimStakingIncentivesModal /> pause handling', () => {
   });
 });
 
+describe('<ClaimStakingIncentivesModal /> closing', () => {
+  it('cancels a claim still being prepared when the modal is closed', async () => {
+    const onClose = jest.fn();
+    renderWithClient(<ClaimStakingIncentivesModal onClose={onClose} />);
+
+    await userEvent.click(screen.getByRole('button', { name: 'Close' }));
+
+    expect(mockCancelPreparedClaim).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(mockCancelPreparedClaim.mock.invocationCallOrder[0]).toBeLessThan(
+      onClose.mock.invocationCallOrder[0],
+    );
+  });
+
+  it('keeps a newer recorded reading when an older pre-wallet result arrives', () => {
+    const { client } = renderWithClient(<ClaimStakingIncentivesModal onClose={jest.fn()} />);
+    const newer = { status: 'unverified', reason: 'newer', observed: { seq: 9 } } as const;
+    client.setQueryData(['govern', 'dispenser-availability', 'claimStakingIncentives'], newer);
+
+    act(() =>
+      mockClaimHookProps?.onUnavailable({
+        status: 'paused',
+        reason: 'older',
+        observed: { seq: 3 },
+      }),
+    );
+
+    expect(
+      client.getQueryData(['govern', 'dispenser-availability', 'claimStakingIncentives']),
+    ).toBe(newer);
+  });
+});
+
 describe('<ClaimStakingIncentives /> pause handling', () => {
   beforeEach(() => {
     jest.clearAllMocks();
@@ -165,13 +212,17 @@ describe('<ClaimStakingIncentives /> pause handling', () => {
   const openButton = () => screen.getByRole('button', { name: 'Claim Staking Incentives' });
 
   it('enables opening the modal when claims are available', () => {
-    mockAvailability = { status: 'available' };
+    mockAvailability = { status: 'available', observed: { seq: 1 } };
     renderWithClient(<ClaimStakingIncentives />);
     expect(openButton()).toBeEnabled();
   });
 
   it('disables opening the modal while paused and explains why', () => {
-    mockAvailability = { status: 'paused', reason: 'The Treasury is paused.' };
+    mockAvailability = {
+      status: 'paused',
+      reason: 'The Treasury is paused.',
+      observed: { seq: 1 },
+    };
     renderWithClient(<ClaimStakingIncentives />);
     expect(openButton()).toBeDisabled();
     expect(screen.getByTestId('claim-availability-paused')).toHaveTextContent(
@@ -180,7 +231,7 @@ describe('<ClaimStakingIncentives /> pause handling', () => {
   });
 
   it('disables opening the modal when availability cannot be verified', () => {
-    mockAvailability = { status: 'unverified', reason: 'read failed' };
+    mockAvailability = { status: 'unverified', reason: 'read failed', observed: { seq: 1 } };
     renderWithClient(<ClaimStakingIncentives />);
     expect(openButton()).toBeDisabled();
     expect(screen.getByText('Unable to verify availability')).toBeInTheDocument();

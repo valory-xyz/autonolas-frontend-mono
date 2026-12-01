@@ -3,7 +3,7 @@ import type { Address } from 'viem';
 
 import { useClaimStakingIncentivesBatch } from './useClaimStakingIncentivesBatch';
 import { ARBITRUM_CHAIN_ID, ROBINHOOD_CHAIN_ID } from 'common-util/functions/arbitrum-bridge';
-import type { ActionAvailability } from 'common-util/functions/dispenser-availability';
+import type { ObservedAvailability } from 'common-util/functions/dispenser-availability';
 
 // Mock wagmi hooks
 const mockWriteContract = jest.fn();
@@ -41,12 +41,12 @@ describe('useClaimStakingIncentivesBatch', () => {
   const onSuccess = jest.fn();
   const onError = jest.fn();
   const onUnavailable = jest.fn();
-  const checkAvailability = jest.fn<Promise<ActionAvailability>, []>();
+  const checkAvailability = jest.fn<Promise<ObservedAvailability>, []>();
   const hookProps = () => ({ onSuccess, onError, onUnavailable, checkAvailability });
 
   beforeEach(() => {
     jest.clearAllMocks();
-    checkAvailability.mockResolvedValue({ status: 'available' });
+    checkAvailability.mockResolvedValue({ status: 'available', observed: { seq: 1 } });
   });
 
   it('should use empty payloads and zero values for non-Arbitrum chains', async () => {
@@ -206,7 +206,7 @@ describe('useClaimStakingIncentivesBatch', () => {
       const order: string[] = [];
       checkAvailability.mockImplementation(async () => {
         order.push('check');
-        return { status: 'available' };
+        return { status: 'available', observed: { seq: 1 } };
       });
       mockWriteContract.mockImplementation(() => order.push('write'));
 
@@ -220,7 +220,7 @@ describe('useClaimStakingIncentivesBatch', () => {
     });
 
     it('active pause: withholds the wallet request and reports the reason', async () => {
-      const paused = { status: 'paused', reason: 'staking paused' } as const;
+      const paused = { status: 'paused', reason: 'staking paused', observed: { seq: 1 } } as const;
       checkAvailability.mockResolvedValue(paused);
 
       const { result } = renderHook(() => useClaimStakingIncentivesBatch(hookProps()));
@@ -234,7 +234,11 @@ describe('useClaimStakingIncentivesBatch', () => {
     });
 
     it('failed read: withholds the wallet request as unverified', async () => {
-      const unverified = { status: 'unverified', reason: 'Unable to verify availability' } as const;
+      const unverified = {
+        status: 'unverified',
+        reason: 'Unable to verify availability',
+        observed: { seq: 1 },
+      } as const;
       checkAvailability.mockResolvedValue(unverified);
 
       const { result } = renderHook(() => useClaimStakingIncentivesBatch(hookProps()));
@@ -259,6 +263,7 @@ describe('useClaimStakingIncentivesBatch', () => {
       expect(onUnavailable).toHaveBeenCalledWith({
         status: 'unverified',
         reason: 'Unable to verify availability',
+        observed: { seq: expect.any(Number) },
       });
       expect(result.current.isCheckingAvailability).toBe(false);
     });
@@ -266,7 +271,9 @@ describe('useClaimStakingIncentivesBatch', () => {
     it('pause arriving mid-flow (during the bridge estimate) stops the claim before the wallet', async () => {
       let paused = false;
       checkAvailability.mockImplementation(async () =>
-        paused ? { status: 'paused', reason: 'paused mid-flow' } : { status: 'available' },
+        paused
+          ? { status: 'paused', reason: 'paused mid-flow', observed: { seq: 2 } }
+          : { status: 'available', observed: { seq: 1 } },
       );
       mockGetArbitrumBridgePayload.mockImplementation(async () => {
         // Governance pauses while the estimate is in flight.
@@ -282,7 +289,78 @@ describe('useClaimStakingIncentivesBatch', () => {
       expect(mockGetArbitrumBridgePayload).toHaveBeenCalledTimes(1);
       expect(checkAvailability).toHaveBeenCalledTimes(1);
       expect(mockWriteContract).not.toHaveBeenCalled();
-      expect(onUnavailable).toHaveBeenCalledWith({ status: 'paused', reason: 'paused mid-flow' });
+      expect(onUnavailable).toHaveBeenCalledWith({
+        status: 'paused',
+        reason: 'paused mid-flow',
+        observed: { seq: 2 },
+      });
+    });
+  });
+  describe('closing before the wallet opens', () => {
+    const arbBatch: [number[], Address[][]] = [
+      [ARBITRUM_CHAIN_ID],
+      [['0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa']],
+    ];
+    const holdEstimate = () => {
+      let finish: (value: unknown) => void = () => undefined;
+      mockGetArbitrumBridgePayload.mockReturnValue(
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+      );
+      return () => finish({ bridgePayload: '0x', value: BigInt(1) });
+    };
+
+    it('unmounting during the bridge estimate does not open the wallet', async () => {
+      const finish = holdEstimate();
+      const { result, unmount } = renderHook(() => useClaimStakingIncentivesBatch(hookProps()));
+      let claim: Promise<unknown> = Promise.resolve();
+      act(() => {
+        claim = result.current.claimIncentivesForBatch(arbBatch);
+      });
+
+      unmount();
+      await act(async () => {
+        finish();
+        await claim;
+      });
+
+      expect(mockWriteContract).not.toHaveBeenCalled();
+      expect(checkAvailability).not.toHaveBeenCalled();
+    });
+
+    it('cancelPreparedClaim during the availability recheck does not open the wallet', async () => {
+      let resolveCheck: (value: ObservedAvailability) => void = () => undefined;
+      checkAvailability.mockReturnValue(
+        new Promise((resolve) => {
+          resolveCheck = resolve;
+        }),
+      );
+      const { result } = renderHook(() => useClaimStakingIncentivesBatch(hookProps()));
+      let claim: Promise<unknown> = Promise.resolve();
+      act(() => {
+        claim = result.current.claimIncentivesForBatch([[100], [arbBatch[1][0]]]);
+      });
+
+      act(() => result.current.cancelPreparedClaim());
+      await act(async () => {
+        resolveCheck({ status: 'available', observed: { seq: 1 } });
+        await claim;
+      });
+
+      expect(mockWriteContract).not.toHaveBeenCalled();
+      expect(onUnavailable).not.toHaveBeenCalled();
+    });
+
+    it('a cancelled claim does not block the next one', async () => {
+      const { result } = renderHook(() => useClaimStakingIncentivesBatch(hookProps()));
+      act(() => result.current.cancelPreparedClaim());
+
+      await act(async () => {
+        await result.current.claimIncentivesForBatch([[100], [arbBatch[1][0]]]);
+      });
+
+      expect(mockWriteContract).toHaveBeenCalledTimes(1);
     });
   });
 });

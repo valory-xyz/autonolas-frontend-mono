@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Address } from 'viem';
 import { mainnet } from 'viem/chains';
 import { useWriteContract } from 'wagmi';
@@ -7,18 +7,19 @@ import { DISPENSER } from 'libs/util-contracts/src/lib/abiAndAddresses';
 
 import { getArbitrumBridgePayload, isOrbitChainId } from 'common-util/functions/arbitrum-bridge';
 import {
-  type ActionAvailability,
+  type ObservedAvailability,
   UNVERIFIED_MESSAGE,
   checkActionAvailability,
+  nextObservationSeq,
 } from 'common-util/functions/dispenser-availability';
 
 type ClaimStakingIncentivesBatchProps = {
   onSuccess: () => void;
   onError: (error: Error) => void;
   /** Called instead of opening the wallet when the claim would fail the pause check. */
-  onUnavailable: (availability: Exclude<ActionAvailability, { status: 'available' }>) => void;
+  onUnavailable: (availability: Exclude<ObservedAvailability, { status: 'available' }>) => void;
   /** Reads the pause state now; injectable for tests. */
-  checkAvailability?: () => Promise<ActionAvailability>;
+  checkAvailability?: () => Promise<ObservedAvailability>;
 };
 
 const checkStakingClaimAvailability = () => checkActionAvailability('claimStakingIncentives');
@@ -33,15 +34,26 @@ export const useClaimStakingIncentivesBatch = ({
   const [isEstimating, setIsEstimating] = useState(false);
   const [isCheckingAvailability, setIsCheckingAvailability] = useState(false);
   const mountedRef = useRef(true);
+  // Bumped to cancel the claim being prepared; each claim compares it with its own run.
+  const runRef = useRef(0);
+
+  /** Drops the claim being prepared, so it never reaches the wallet (e.g. the modal closed). */
+  const cancelPreparedClaim = useCallback(() => {
+    runRef.current += 1;
+  }, []);
 
   useEffect(() => {
     return () => {
       mountedRef.current = false;
+      runRef.current += 1;
     };
   }, []);
 
   const claimIncentivesForBatch = async (batch: [number[], Address[][]]) => {
     const [chainIds, stakingTargets] = batch;
+    runRef.current += 1;
+    const run = runRef.current;
+    const isCancelled = () => run !== runRef.current || !mountedRef.current;
 
     const bridgePayloads: `0x${string}`[] = chainIds.map(() => '0x');
     const valueAmounts: bigint[] = chainIds.map(() => BigInt(0));
@@ -69,11 +81,13 @@ export const useClaimStakingIncentivesBatch = ({
           valueAmounts[index] = value;
         }
       } catch (error) {
+        if (isCancelled()) return;
         onError(error instanceof Error ? error : new Error('Failed to estimate bridge gas'));
         return;
       } finally {
         if (mountedRef.current) setIsEstimating(false);
       }
+      if (isCancelled()) return;
     }
 
     const totalValue = valueAmounts.reduce((sum, v) => sum + v, BigInt(0));
@@ -82,15 +96,18 @@ export const useClaimStakingIncentivesBatch = ({
     // modal is open or while the bridge estimate runs, and the wallet must not be asked to sign a
     // claim the Dispenser will reject or whose availability could not be read.
     if (mountedRef.current) setIsCheckingAvailability(true);
-    let availability: ActionAvailability;
+    const seq = nextObservationSeq();
+    let availability: ObservedAvailability;
     try {
       availability = await checkAvailability();
     } catch (error) {
       console.error('Failed to check staking claim availability', error);
-      availability = { status: 'unverified', reason: UNVERIFIED_MESSAGE };
+      availability = { status: 'unverified', reason: UNVERIFIED_MESSAGE, observed: { seq } };
     } finally {
       if (mountedRef.current) setIsCheckingAvailability(false);
     }
+    // Closed (or replaced by another claim) while the recheck ran: never open the wallet.
+    if (isCancelled()) return;
     if (availability.status !== 'available') {
       onUnavailable(availability);
       return;
@@ -117,6 +134,7 @@ export const useClaimStakingIncentivesBatch = ({
 
   return {
     claimIncentivesForBatch,
+    cancelPreparedClaim,
     isPending: isWritePending || isEstimating || isCheckingAvailability,
     isEstimating,
     isCheckingAvailability,

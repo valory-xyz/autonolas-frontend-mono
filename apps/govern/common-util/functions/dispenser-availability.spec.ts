@@ -5,14 +5,17 @@ import {
   UNVERIFIED_MESSAGE,
   checkActionAvailability,
   getActionAvailability,
+  isNewerObservation,
   readPauseReadings,
 } from './dispenser-availability';
 
 const mockReadContracts = jest.fn();
 const mockReadContract = jest.fn();
+const mockGetBlockNumber = jest.fn();
 jest.mock('@wagmi/core', () => ({
   readContracts: (...args: unknown[]) => mockReadContracts(...args),
   readContract: (...args: unknown[]) => mockReadContract(...args),
+  getBlockNumber: (...args: unknown[]) => mockGetBlockNumber(...args),
 }));
 jest.mock('common-util/config/wagmi', () => ({ wagmiConfig: {} }));
 jest.mock('libs/util-contracts/src/lib/abiAndAddresses', () => ({
@@ -106,7 +109,10 @@ describe('getActionAvailability', () => {
 });
 
 describe('readPauseReadings', () => {
-  beforeEach(() => jest.clearAllMocks());
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockGetBlockNumber.mockResolvedValue(BigInt(100));
+  });
 
   it('reads the Treasury the Dispenser points to, not the TREASURY constant', async () => {
     const repointed = '0x1111111111111111111111111111111111111111';
@@ -116,11 +122,77 @@ describe('readPauseReadings', () => {
     await expect(readPauseReadings()).resolves.toEqual({
       dispenserPaused: 2,
       treasuryPaused: 1,
+      treasury: repointed,
+      blockNumber: BigInt(100),
     });
     expect(mockReadContract).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({ address: repointed, functionName: 'paused', chainId: 1 }),
     );
+  });
+
+  // Regression (review A1): the Treasury flag must belong to the Treasury bound at the same block.
+  it('reads both pause flags and the Treasury binding at one block', async () => {
+    mockReadContracts.mockResolvedValue([0, '0x1111111111111111111111111111111111111111']);
+    mockReadContract.mockResolvedValue(1);
+
+    await readPauseReadings();
+
+    expect(mockGetBlockNumber).toHaveBeenCalledWith(expect.anything(), { chainId: 1 });
+    expect(mockReadContracts).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ blockNumber: BigInt(100) }),
+    );
+    expect(mockReadContract).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ blockNumber: BigInt(100) }),
+    );
+  });
+
+  it('is unverified when the block number cannot be read, and reads nothing else', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    mockGetBlockNumber.mockRejectedValue(new Error('RPC down'));
+
+    const result = await checkActionAvailability('claimStakingIncentives');
+
+    expect(result.status).toBe('unverified');
+    expect(mockReadContracts).not.toHaveBeenCalled();
+    jest.restoreAllMocks();
+  });
+});
+
+describe('observation order', () => {
+  it('orders by block when both readings have one, else by start order', () => {
+    expect(
+      isNewerObservation(
+        { seq: 1, blockNumber: BigInt(101) },
+        { seq: 2, blockNumber: BigInt(100) },
+      ),
+    ).toBe(true);
+    expect(
+      isNewerObservation(
+        { seq: 2, blockNumber: BigInt(100) },
+        { seq: 1, blockNumber: BigInt(101) },
+      ),
+    ).toBe(false);
+    expect(isNewerObservation({ seq: 3 }, { seq: 2, blockNumber: BigInt(100) })).toBe(true);
+    expect(isNewerObservation({ seq: 2, blockNumber: BigInt(100) }, { seq: 3 })).toBe(false);
+    expect(
+      isNewerObservation(
+        { seq: 3, blockNumber: BigInt(100) },
+        { seq: 2, blockNumber: BigInt(100) },
+      ),
+    ).toBe(true);
+  });
+
+  it('tags a reading with the start order and the block it read', async () => {
+    mockGetBlockNumber.mockResolvedValue(BigInt(7));
+    mockReadContracts.mockResolvedValue([0, '0x1111111111111111111111111111111111111111']);
+    mockReadContract.mockResolvedValue(1);
+    const first = await checkActionAvailability('claimStakingIncentives');
+    const second = await checkActionAvailability('claimStakingIncentives');
+    expect(first.observed.blockNumber).toBe(BigInt(7));
+    expect(second.observed.seq).toBeGreaterThan(first.observed.seq);
   });
 });
 
@@ -132,6 +204,7 @@ describe('checkActionAvailability', () => {
   afterEach(() => jest.restoreAllMocks());
 
   it('is unverified, not available, when the Dispenser read fails', async () => {
+    mockGetBlockNumber.mockResolvedValue(BigInt(100));
     mockReadContracts.mockRejectedValue(new Error('RPC down'));
     const result = await checkActionAvailability('claimStakingIncentives');
     expect(result.status).toBe('unverified');
@@ -139,6 +212,7 @@ describe('checkActionAvailability', () => {
   });
 
   it('is unverified when the Treasury read fails', async () => {
+    mockGetBlockNumber.mockResolvedValue(BigInt(100));
     mockReadContracts.mockResolvedValue([0, '0xa0DA53447C0f6C4987964d8463da7e6628B30f82']);
     mockReadContract.mockRejectedValue(new Error('execution reverted'));
     const result = await checkActionAvailability('claimStakingIncentives');
@@ -146,10 +220,12 @@ describe('checkActionAvailability', () => {
   });
 
   it('is available when both flags are unpaused', async () => {
+    mockGetBlockNumber.mockResolvedValue(BigInt(100));
     mockReadContracts.mockResolvedValue([0, '0xa0DA53447C0f6C4987964d8463da7e6628B30f82']);
     mockReadContract.mockResolvedValue(1);
     await expect(checkActionAvailability('claimStakingIncentives')).resolves.toEqual({
       status: 'available',
+      observed: { seq: expect.any(Number), blockNumber: BigInt(100) },
     });
   });
 });

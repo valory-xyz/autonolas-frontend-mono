@@ -1,4 +1,4 @@
-import { readContract, readContracts } from '@wagmi/core';
+import { getBlockNumber, readContract, readContracts } from '@wagmi/core';
 import type { Abi, Address } from 'viem';
 import { mainnet } from 'viem/chains';
 
@@ -36,6 +36,10 @@ export type DispenserAction = 'claimStakingIncentives' | 'claimOwnerIncentives' 
 export type PauseReadings = {
   dispenserPaused: number;
   treasuryPaused: number;
+  /** The Treasury the Dispenser pointed to at `blockNumber`. */
+  treasury: Address;
+  /** Every value above was read at this block. */
+  blockNumber: bigint;
 };
 
 export type ActionAvailability =
@@ -44,6 +48,26 @@ export type ActionAvailability =
   | { status: 'unverified'; reason: string };
 
 export const UNVERIFIED_MESSAGE = 'Unable to verify availability';
+
+/**
+ * When a reading was taken: `seq` is assigned when the check starts, `blockNumber` when its reads
+ * succeeded. Used so a check that started earlier, or read an older block, never replaces a newer
+ * result (e.g. a slow poll overwriting the pause the pre-wallet recheck just found).
+ */
+export type Observation = { seq: number; blockNumber?: bigint };
+export type ObservedAvailability = ActionAvailability & { observed: Observation };
+
+let lastObservationSeq = 0;
+export const nextObservationSeq = () => {
+  lastObservationSeq += 1;
+  return lastObservationSeq;
+};
+
+/** True when `a` was observed after `b`: by block when both have one, else by start order. */
+export const isNewerObservation = (a: Observation, b: Observation) =>
+  a.blockNumber !== undefined && b.blockNumber !== undefined && a.blockNumber !== b.blockNumber
+    ? a.blockNumber > b.blockNumber
+    : a.seq > b.seq;
 
 const PAUSES_BY_ACTION: Record<DispenserAction, readonly DispenserPause[]> = {
   claimStakingIncentives: [DispenserPause.StakingIncentivesPaused, DispenserPause.AllPaused],
@@ -69,7 +93,7 @@ const isKnownTreasuryPause = (value: number) =>
  */
 export const getActionAvailability = (
   action: DispenserAction,
-  { dispenserPaused, treasuryPaused }: PauseReadings,
+  { dispenserPaused, treasuryPaused }: Pick<PauseReadings, 'dispenserPaused' | 'treasuryPaused'>,
 ): ActionAvailability => {
   if (action === 'retain') return { status: 'available' };
 
@@ -110,12 +134,15 @@ const dispenserParams = {
 } as const;
 
 /**
- * Reads the two pause flags the Dispenser checks. The Treasury is the one the Dispenser points to
- * on chain, not the `TREASURY` constant, so a repointed Treasury is still the one checked.
+ * Reads the two pause flags the Dispenser checks, and the Treasury binding, all at one block, so
+ * the Treasury flag belongs to the Treasury the Dispenser pointed to at that same block. The
+ * Treasury is the one the Dispenser points to on chain, not the `TREASURY` constant.
  */
 export const readPauseReadings = async (): Promise<PauseReadings> => {
+  const blockNumber = await getBlockNumber(wagmiConfig, { chainId: MAINNET_CHAIN_ID });
   const [dispenserPaused, treasury] = await readContracts(wagmiConfig, {
     allowFailure: false,
+    blockNumber,
     contracts: [
       { ...dispenserParams, functionName: 'paused' },
       { ...dispenserParams, functionName: 'treasury' },
@@ -126,22 +153,34 @@ export const readPauseReadings = async (): Promise<PauseReadings> => {
     abi: TREASURY.abi as Abi,
     chainId: MAINNET_CHAIN_ID,
     functionName: 'paused',
+    blockNumber,
   });
-  return { dispenserPaused: Number(dispenserPaused), treasuryPaused: Number(treasuryPaused) };
+  return {
+    dispenserPaused: Number(dispenserPaused),
+    treasuryPaused: Number(treasuryPaused),
+    treasury: treasury as Address,
+    blockNumber,
+  };
 };
 
 /** Reads the pause flags now and decides `action`; any failed read is `unverified`. */
 export const checkActionAvailability = async (
   action: DispenserAction,
   read: () => Promise<PauseReadings> = readPauseReadings,
-): Promise<ActionAvailability> => {
+): Promise<ObservedAvailability> => {
+  const seq = nextObservationSeq();
   try {
-    return getActionAvailability(action, await read());
+    const readings = await read();
+    return {
+      ...getActionAvailability(action, readings),
+      observed: { seq, blockNumber: readings.blockNumber },
+    };
   } catch (error) {
     console.error('Failed to read the Dispenser pause state', error);
     return {
       status: 'unverified',
       reason: `${UNVERIFIED_MESSAGE}: the pause state could not be read. The claim is held until it can be checked.`,
+      observed: { seq },
     };
   }
 };

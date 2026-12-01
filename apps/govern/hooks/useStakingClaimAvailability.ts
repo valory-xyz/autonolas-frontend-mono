@@ -1,9 +1,10 @@
-import { useQuery } from '@tanstack/react-query';
+import { type QueryClient, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCallback } from 'react';
 
 import {
-  type ActionAvailability,
+  type ObservedAvailability,
   checkActionAvailability,
+  isNewerObservation,
 } from 'common-util/functions/dispenser-availability';
 
 export const STAKING_CLAIM_AVAILABILITY_QUERY_KEY = [
@@ -15,7 +16,20 @@ export const STAKING_CLAIM_AVAILABILITY_QUERY_KEY = [
 /** How often an open claim view re-reads the pause state, so a pause that lands is shown. */
 export const AVAILABILITY_POLL_MS = 15_000;
 
-export type StakingClaimAvailability = ActionAvailability | { status: 'checking' };
+export type StakingClaimAvailability = ObservedAvailability | { status: 'checking' };
+
+/** `incoming` unless `current` was observed after it (see `isNewerObservation`). */
+const newestOf = (current: ObservedAvailability | undefined, incoming: ObservedAvailability) =>
+  current?.observed && isNewerObservation(current.observed, incoming.observed) ? current : incoming;
+
+/**
+ * Writes a reading into the shared query unless a newer one is already there, so the pre-wallet
+ * recheck and the poll can resolve in any order without an older result winning.
+ */
+export const recordAvailability = (queryClient: QueryClient, incoming: ObservedAvailability) =>
+  queryClient.setQueryData<ObservedAvailability>(STAKING_CLAIM_AVAILABILITY_QUERY_KEY, (current) =>
+    newestOf(current, incoming),
+  );
 
 /**
  * Whether staking incentive claims pass the Dispenser's pause check. `checkActionAvailability`
@@ -25,9 +39,17 @@ export const useStakingClaimAvailability = ({
   enabled = true,
   pollIntervalMs,
 }: { enabled?: boolean; pollIntervalMs?: number } = {}) => {
+  const queryClient = useQueryClient();
   const { data, refetch, isFetching } = useQuery({
     queryKey: STAKING_CLAIM_AVAILABILITY_QUERY_KEY,
-    queryFn: () => checkActionAvailability('claimStakingIncentives'),
+    queryFn: async () => {
+      const incoming = await checkActionAvailability('claimStakingIncentives');
+      // A poll that started before a newer reading was recorded keeps the newer one.
+      return newestOf(
+        queryClient.getQueryData<ObservedAvailability>(STAKING_CLAIM_AVAILABILITY_QUERY_KEY),
+        incoming,
+      );
+    },
     enabled,
     refetchInterval: pollIntervalMs ?? false,
     refetchOnWindowFocus: true,

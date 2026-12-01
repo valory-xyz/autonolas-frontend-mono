@@ -9,8 +9,8 @@ import { useClaimableNomineesBatches } from 'hooks/useClaimableNomineeBatches';
 import { useClaimStakingIncentivesBatch } from 'hooks/useClaimStakingIncentivesBatch';
 import {
   AVAILABILITY_POLL_MS,
-  STAKING_CLAIM_AVAILABILITY_QUERY_KEY,
   type StakingClaimAvailability,
+  recordAvailability,
   useStakingClaimAvailability,
 } from 'hooks/useStakingClaimAvailability';
 
@@ -81,35 +81,36 @@ export const ClaimStakingIncentivesModal = ({ onClose }: ClaimStakingIncentivesM
 
   const { nomineesToClaimBatches, isLoadingClaimableBatches, clearClaimableBatches } =
     useClaimableNomineesBatches();
-  const { claimIncentivesForBatch, isPending, isEstimating } = useClaimStakingIncentivesBatch({
-    onSuccess: () => {
-      setClaimedBatches((prev) => [...prev, currentBatch]);
-      // Only move to next batch, if more batches are remaining.
-      if (currentBatch < nomineesToClaimBatches.length - 1) {
-        setTimeout(() => {
-          setCurrentBatch((prev) => prev + 1);
-        }, STEP_CHANGE_DELAY);
-      }
-      notifySuccess(`Staking incentives for batch ${currentBatch + 1} claimed successfully`);
-    },
-    onError: (error) => {
-      console.error(error);
-      notifyError(
-        `Failed to claim staking incentives for batch ${currentBatch + 1}`,
-        error instanceof Error ? error.message : undefined,
-      );
-    },
-    onUnavailable: (latest) => {
-      // The pre-wallet recheck is fresher than the polled value: show it everywhere at once.
-      queryClient.setQueryData(STAKING_CLAIM_AVAILABILITY_QUERY_KEY, latest);
-      notifyError(
-        latest.status === 'paused'
-          ? `Batch ${currentBatch + 1} was not sent: staking incentive claims are paused`
-          : `Batch ${currentBatch + 1} was not sent: unable to verify availability`,
-        latest.reason,
-      );
-    },
-  });
+  const { claimIncentivesForBatch, cancelPreparedClaim, isPending, isEstimating } =
+    useClaimStakingIncentivesBatch({
+      onSuccess: () => {
+        setClaimedBatches((prev) => [...prev, currentBatch]);
+        // Only move to next batch, if more batches are remaining.
+        if (currentBatch < nomineesToClaimBatches.length - 1) {
+          setTimeout(() => {
+            setCurrentBatch((prev) => prev + 1);
+          }, STEP_CHANGE_DELAY);
+        }
+        notifySuccess(`Staking incentives for batch ${currentBatch + 1} claimed successfully`);
+      },
+      onError: (error) => {
+        console.error(error);
+        notifyError(
+          `Failed to claim staking incentives for batch ${currentBatch + 1}`,
+          error instanceof Error ? error.message : undefined,
+        );
+      },
+      onUnavailable: (latest) => {
+        // Shown everywhere at once, unless an even newer reading is already recorded.
+        recordAvailability(queryClient, latest);
+        notifyError(
+          latest.status === 'paused'
+            ? `Batch ${currentBatch + 1} was not sent: staking incentive claims are paused`
+            : `Batch ${currentBatch + 1} was not sent: unable to verify availability`,
+          latest.reason,
+        );
+      },
+    });
 
   const nomineesForCurrentBatch = useMemo(() => {
     const [, currentBatchNomineesSubArray] = nomineesToClaimBatches?.[currentBatch] ?? [];
@@ -125,6 +126,8 @@ export const ClaimStakingIncentivesModal = ({ onClose }: ClaimStakingIncentivesM
   }, [currentBatch, nomineesToClaimBatches, stakingContracts]);
 
   const handleClose = () => {
+    // A claim still being prepared must not open the wallet after the modal is gone.
+    cancelPreparedClaim();
     /* Clear claimable batches when the modal is closed, 
     this will ensure every time the modal is opened again it has the latest content. */
     clearClaimableBatches();
