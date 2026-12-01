@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { Button, Collapse, Flex, Modal, Space, Spin, Steps, Table, Tag, Typography } from 'antd';
 
 import { formatWeiNumber, notifyError, notifySuccess } from 'libs/util-functions/src';
@@ -6,7 +7,14 @@ import { useAppSelector } from 'store/index';
 import { StakingContract } from 'types';
 import { useClaimableNomineesBatches } from 'hooks/useClaimableNomineeBatches';
 import { useClaimStakingIncentivesBatch } from 'hooks/useClaimStakingIncentivesBatch';
+import {
+  AVAILABILITY_POLL_MS,
+  STAKING_CLAIM_AVAILABILITY_QUERY_KEY,
+  type StakingClaimAvailability,
+  useStakingClaimAvailability,
+} from 'hooks/useStakingClaimAvailability';
 
+import { ClaimAvailabilityAlert, isClaimAvailable } from './ClaimAvailabilityAlert';
 import { StakingIncentivesModalContainer } from './styles';
 
 const { Text } = Typography;
@@ -66,6 +74,10 @@ export const ClaimStakingIncentivesModal = ({ onClose }: ClaimStakingIncentivesM
   const [currentBatch, setCurrentBatch] = useState(0);
   const [claimedBatches, setClaimedBatches] = useState<number[]>([]);
   const { stakingContracts } = useAppSelector((state) => state.govern);
+  const queryClient = useQueryClient();
+
+  // Polled while the modal is open, so a pause that lands mid-flow disables the claim.
+  const { availability } = useStakingClaimAvailability({ pollIntervalMs: AVAILABILITY_POLL_MS });
 
   const { nomineesToClaimBatches, isLoadingClaimableBatches, clearClaimableBatches } =
     useClaimableNomineesBatches();
@@ -85,6 +97,16 @@ export const ClaimStakingIncentivesModal = ({ onClose }: ClaimStakingIncentivesM
       notifyError(
         `Failed to claim staking incentives for batch ${currentBatch + 1}`,
         error instanceof Error ? error.message : undefined,
+      );
+    },
+    onUnavailable: (latest) => {
+      // The pre-wallet recheck is fresher than the polled value: show it everywhere at once.
+      queryClient.setQueryData(STAKING_CLAIM_AVAILABILITY_QUERY_KEY, latest);
+      notifyError(
+        latest.status === 'paused'
+          ? `Batch ${currentBatch + 1} was not sent: staking incentive claims are paused`
+          : `Batch ${currentBatch + 1} was not sent: unable to verify availability`,
+        latest.reason,
       );
     },
   });
@@ -124,6 +146,7 @@ export const ClaimStakingIncentivesModal = ({ onClose }: ClaimStakingIncentivesM
           nomineesForCurrentBatch={nomineesForCurrentBatch}
           isPending={isPending}
           isEstimating={isEstimating}
+          availability={availability}
           handleClaimForBatch={handleClaimForBatch}
         />
       )}
@@ -153,6 +176,7 @@ type ModalContentProps = {
   nomineesForCurrentBatch: StakingContract[];
   isPending: boolean;
   isEstimating: boolean;
+  availability: StakingClaimAvailability;
   handleClaimForBatch: () => void;
 };
 
@@ -163,6 +187,7 @@ const ModalContent = ({
   nomineesForCurrentBatch,
   isPending,
   isEstimating,
+  availability,
   handleClaimForBatch,
 }: ModalContentProps) => (
   <StakingIncentivesModalContainer>
@@ -198,9 +223,21 @@ const ModalContent = ({
         ]}
       />
 
+      {!isCurrentBatchClaimed && <ClaimAvailabilityAlert availability={availability} />}
+
       {!isCurrentBatchClaimed && (
-        <Button type="primary" size="large" loading={isPending} onClick={handleClaimForBatch}>
-          {isEstimating ? 'Estimating bridge costs...' : 'Claim Incentives'}
+        <Button
+          type="primary"
+          size="large"
+          loading={isPending}
+          disabled={!isClaimAvailable(availability)}
+          onClick={handleClaimForBatch}
+        >
+          {isEstimating
+            ? 'Estimating bridge costs...'
+            : availability.status === 'checking'
+              ? 'Checking availability...'
+              : 'Claim Incentives'}
         </Button>
       )}
     </Flex>

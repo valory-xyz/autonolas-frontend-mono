@@ -6,18 +6,32 @@ import { useWriteContract } from 'wagmi';
 import { DISPENSER } from 'libs/util-contracts/src/lib/abiAndAddresses';
 
 import { getArbitrumBridgePayload, isOrbitChainId } from 'common-util/functions/arbitrum-bridge';
+import {
+  type ActionAvailability,
+  UNVERIFIED_MESSAGE,
+  checkActionAvailability,
+} from 'common-util/functions/dispenser-availability';
 
 type ClaimStakingIncentivesBatchProps = {
   onSuccess: () => void;
   onError: (error: Error) => void;
+  /** Called instead of opening the wallet when the claim would fail the pause check. */
+  onUnavailable: (availability: Exclude<ActionAvailability, { status: 'available' }>) => void;
+  /** Reads the pause state now; injectable for tests. */
+  checkAvailability?: () => Promise<ActionAvailability>;
 };
+
+const checkStakingClaimAvailability = () => checkActionAvailability('claimStakingIncentives');
 
 export const useClaimStakingIncentivesBatch = ({
   onSuccess,
   onError,
+  onUnavailable,
+  checkAvailability = checkStakingClaimAvailability,
 }: ClaimStakingIncentivesBatchProps) => {
   const { writeContract, isPending: isWritePending } = useWriteContract();
   const [isEstimating, setIsEstimating] = useState(false);
+  const [isCheckingAvailability, setIsCheckingAvailability] = useState(false);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -64,6 +78,24 @@ export const useClaimStakingIncentivesBatch = ({
 
     const totalValue = valueAmounts.reduce((sum, v) => sum + v, BigInt(0));
 
+    // Re-read the pause state as the last step before the wallet opens: a pause can land while the
+    // modal is open or while the bridge estimate runs, and the wallet must not be asked to sign a
+    // claim the Dispenser will reject or whose availability could not be read.
+    if (mountedRef.current) setIsCheckingAvailability(true);
+    let availability: ActionAvailability;
+    try {
+      availability = await checkAvailability();
+    } catch (error) {
+      console.error('Failed to check staking claim availability', error);
+      availability = { status: 'unverified', reason: UNVERIFIED_MESSAGE };
+    } finally {
+      if (mountedRef.current) setIsCheckingAvailability(false);
+    }
+    if (availability.status !== 'available') {
+      onUnavailable(availability);
+      return;
+    }
+
     return writeContract(
       {
         address: DISPENSER.addresses[mainnet.id],
@@ -83,5 +115,10 @@ export const useClaimStakingIncentivesBatch = ({
     );
   };
 
-  return { claimIncentivesForBatch, isPending: isWritePending || isEstimating, isEstimating };
+  return {
+    claimIncentivesForBatch,
+    isPending: isWritePending || isEstimating || isCheckingAvailability,
+    isEstimating,
+    isCheckingAvailability,
+  };
 };
