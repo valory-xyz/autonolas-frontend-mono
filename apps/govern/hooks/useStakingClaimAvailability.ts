@@ -1,4 +1,4 @@
-import { type QueryClient, useQuery, useQueryClient } from '@tanstack/react-query';
+import { type QueryClient, useQuery } from '@tanstack/react-query';
 import { useCallback } from 'react';
 
 import {
@@ -39,17 +39,12 @@ export const useStakingClaimAvailability = ({
   enabled = true,
   pollIntervalMs,
 }: { enabled?: boolean; pollIntervalMs?: number } = {}) => {
-  const queryClient = useQueryClient();
   const { data, refetch, isFetching } = useQuery({
     queryKey: STAKING_CLAIM_AVAILABILITY_QUERY_KEY,
-    queryFn: async () => {
-      const incoming = await checkActionAvailability('claimStakingIncentives');
-      // A poll that started before a newer reading was recorded keeps the newer one.
-      return newestOf(
-        queryClient.getQueryData<ObservedAvailability>(STAKING_CLAIM_AVAILABILITY_QUERY_KEY),
-        incoming,
-      );
-    },
+    queryFn: () => checkActionAvailability('claimStakingIncentives'),
+    // Compare at the cache write so a completed poll cannot overwrite a newer pre-wallet read.
+    structuralSharing: (current, incoming) =>
+      newestOf(current as ObservedAvailability | undefined, incoming as ObservedAvailability),
     enabled,
     refetchInterval: pollIntervalMs ?? false,
     refetchOnWindowFocus: true,

@@ -111,6 +111,21 @@ describe('useStakingClaimAvailability', () => {
       expect(result.current.availability).toEqual(newer);
     });
 
+    it('preserves a pause recorded as an older poll is completing', async () => {
+      const finishPoll = holdCheck();
+      renderHook(() => useStakingClaimAvailability(), { wrapper });
+      const pause = { status: 'paused', reason: 'block 101', ...at(2, 101n) } as const;
+
+      await act(async () => {
+        finishPoll({ status: 'available', ...at(1, 100n) });
+        await Promise.resolve();
+        recordAvailability(client, pause);
+      });
+      await waitFor(() => expect(client.isFetching()).toBe(0));
+
+      expect(client.getQueryData(STAKING_CLAIM_AVAILABILITY_QUERY_KEY)).toEqual(pause);
+    });
+
     it('a reading of an older block loses even when it finished later', () => {
       recordAvailability(client, { status: 'paused', reason: 'block 101', ...at(1, BigInt(101)) });
       recordAvailability(client, { status: 'available', ...at(2, BigInt(100)) });
