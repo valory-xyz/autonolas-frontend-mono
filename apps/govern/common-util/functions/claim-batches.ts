@@ -33,6 +33,7 @@ export type ClaimStep = {
 export type ClaimableBatchesRefresh<Step extends ClaimStep = ClaimStep> = {
   steps: Step[];
   change: CursorChange;
+  isComplete: boolean;
 };
 
 /** A claim cursor per nominee (chain and address); a nominee that was not read has none. */

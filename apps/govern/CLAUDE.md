@@ -67,10 +67,11 @@ Staking incentives are claimed via the `Dispenser.claimStakingIncentivesBatch` c
    - `discardPreparedClaim()`, closing the modal, or unmounting drops a preparation in flight.
    - A confirmed claim records `claimedThroughOfPrepared(summary)` (each window's end), then the plan is refreshed.
    - Claims in flight are kept per account in `pendingClaims`. A sent claim carries its expected cursor advances for receipt handling. A receipt or proof that the transaction's sender nonce is consumed at the safe block clears the guard. If the receipt wait expires, the hash still blocks further sends and the receipt lookup continues when the modal is open. An on-chain cursor can be advanced by other callers.
+   - **Across tabs**: claims and `retain()` take the same browser lock per account before opening the wallet. A local storage entry is written before dispatch and stays until the receipt or the sender's safe nonce proves the request has settled. A second tab can check that entry. A hashless request can only be cleared after checking the wallet and acquiring its lock.
    - **Reloads**: `store/persist.ts` saves `pendingClaims`, `pendingRetains` and `ownClaimedThrough` to `localStorage` and restores them on load. `preparing` is dropped, `waiting` becomes `unconfirmed`, `sending` stays (dismissable). A hashless request left by a reload can be cleared after checking the wallet.
 4. `components/Donate/ClaimStakingIncentivesModal.tsx` + `ClaimPlanPreview.tsx`.
    - The modal previews incentives, returns (including withheld credit) and transactions, and explains each contract's cursor advances (`describeTargetPlan`).
-   - Unverified contracts are listed as not in the plan.
+   - Unverified contracts are listed outside the executable plan. An empty plan with unverified quotes shows that no verified claim is ready.
    - "Simulate the next transaction" prepares the first step. `PreparedClaimPanel` shows each target's epochs and effects, withheld credit, ETH attached, gas and the fee bound, and lists every difference (`describeDifference`) before "Confirm and open wallet".
 
 ### retain()

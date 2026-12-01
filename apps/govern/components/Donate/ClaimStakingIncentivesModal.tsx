@@ -251,8 +251,10 @@ const PlanContent = ({
         </Button>
       </>
     ) : (
-      <Text style={{ fontSize: 16 }} data-testid="nothing-to-claim">
-        Nothing left to claim: no unprocessed epoch pays an incentive or returns an amount.
+      <Text style={{ fontSize: 16 }} data-testid={plan.isComplete ? 'nothing-to-claim' : undefined}>
+        {plan.isComplete
+          ? 'Nothing left to claim. No unprocessed epoch pays an incentive or returns an amount.'
+          : 'No verified claim is ready. Some epochs could not be quoted.'}
       </Text>
     )}
   </Flex>

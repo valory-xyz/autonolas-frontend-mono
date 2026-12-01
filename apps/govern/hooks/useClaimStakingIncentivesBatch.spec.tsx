@@ -9,6 +9,8 @@ import {
   WaitForTransactionReceiptTimeoutError,
 } from 'viem';
 
+import { installSharedWalletTestBrowser } from 'common-util/functions/shared-wallet-request.test-utils';
+
 import { governReducer, setPendingClaim } from 'store/govern';
 import type { ClaimStep, CursorChange } from 'common-util/functions/claim-batches';
 import { nomineeKey } from 'common-util/functions/nominee-key';
@@ -142,13 +144,19 @@ const wrapper = ({ children }: { children: ReactNode }) => (
   <Provider store={store}>{children}</Provider>
 );
 
-const setup = (rebuiltBatches: ClaimStep[] = [REBUILT], change: CursorChange = 'concurrent') => {
+const setup = (
+  rebuiltBatches: ClaimStep[] = [REBUILT],
+  change: CursorChange = 'concurrent',
+  isComplete = true,
+) => {
   const props = {
     onSuccess: jest.fn(),
     onNotice: jest.fn(),
     onLateReceipt: jest.fn(),
     onReceiptLookupFailed: jest.fn(),
-    refetchClaimableBatches: jest.fn().mockResolvedValue({ steps: rebuiltBatches, change }),
+    refetchClaimableBatches: jest
+      .fn()
+      .mockResolvedValue({ steps: rebuiltBatches, change, isComplete }),
     onBatchesRebuilt: jest.fn(),
   };
   const { result, unmount, rerender } = renderHook(() => useClaimStakingIncentivesBatch(props), {
@@ -199,6 +207,7 @@ const settleLater = () => {
 
 describe('useClaimStakingIncentivesBatch', () => {
   beforeEach(() => {
+    installSharedWalletTestBrowser();
     jest.resetAllMocks();
     store = configureStore({ reducer: { govern: governReducer } });
     mockAccount.current = ACCOUNT;
@@ -594,7 +603,7 @@ describe('useClaimStakingIncentivesBatch', () => {
 
       const reopened = setup();
       expect(reopened.result.current.canDismissPendingClaim).toBe(false);
-      act(() => reopened.result.current.dismissPendingClaim());
+      await act(() => reopened.result.current.dismissPendingClaim());
       await reopened.claim();
       expect(mockWriteContract).toHaveBeenCalledTimes(1);
 
@@ -615,7 +624,7 @@ describe('useClaimStakingIncentivesBatch', () => {
       );
       const { result } = setup();
       expect(result.current.canDismissPendingClaim).toBe(true);
-      act(() => result.current.dismissPendingClaim());
+      await act(() => result.current.dismissPendingClaim());
 
       expect(result.current.claimButtonState).toBe('idle');
       expect(pendingStatuses()).toEqual([]);
@@ -887,7 +896,7 @@ describe('useClaimStakingIncentivesBatch', () => {
       expect(mockGetTransactionReceipt).not.toHaveBeenCalled();
       // It may still mine, so it cannot be dismissed.
       expect(reopened.result.current.canDismissPendingClaim).toBe(false);
-      act(() => reopened.result.current.dismissPendingClaim());
+      await act(() => reopened.result.current.dismissPendingClaim());
       expect(pendingStatuses()).toEqual([`waiting ${HASH}`]);
     });
 
@@ -938,7 +947,7 @@ describe('useClaimStakingIncentivesBatch', () => {
         let ownAtRefresh: object | undefined;
         props.refetchClaimableBatches.mockImplementation(async () => {
           ownAtRefresh = ownClaims();
-          return { steps: [], change: 'none' };
+          return { steps: [], change: 'none', isComplete: true };
         });
         mockGetTransactionReceipt.mockResolvedValue({ status: 'success', transactionHash: HASH });
 
@@ -1107,7 +1116,7 @@ describe('useClaimStakingIncentivesBatch', () => {
           { status: 'unconfirmed', hash: HASH, transaction: { from: ACCOUNT, nonce: 3 } },
         ]);
         expect(result.current.canDismissPendingClaim).toBe(false);
-        act(() => result.current.dismissPendingClaim());
+        await act(() => result.current.dismissPendingClaim());
         await claim();
         expect(mockWriteContract).toHaveBeenCalledTimes(1);
         expect(result.current.pendingHash).toBe(HASH);
@@ -1270,5 +1279,15 @@ describe('useClaimStakingIncentivesBatch', () => {
     expect(result.current.prepared).toBeNull();
     expect(props.refetchClaimableBatches).toHaveBeenCalledTimes(1);
     expect(props.onNotice).toHaveBeenCalledWith({ kind: 'claims-changed' });
+  });
+  it('does not report an empty plan if a concurrent refresh left unverified quotes', async () => {
+    mockPrepareClaim.mockRejectedValueOnce(new RevertError('cursor moved'));
+    const { claim, props } = setup([], 'concurrent', false);
+
+    await claim();
+
+    expect(mockWriteContract).not.toHaveBeenCalled();
+    expect(props.onNotice).toHaveBeenCalledWith({ kind: 'claims-changed' });
+    expect(props.onNotice).not.toHaveBeenCalledWith({ kind: 'nothing-to-claim' });
   });
 });

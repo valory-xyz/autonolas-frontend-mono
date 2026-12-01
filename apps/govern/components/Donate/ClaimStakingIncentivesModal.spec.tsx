@@ -160,6 +160,10 @@ describe('<ClaimStakingIncentivesModal /> plan preview', () => {
     renderModal();
     expect(screen.getByTestId('plan-unverified')).toBeInTheDocument();
     expect(screen.getAllByText('Unverified').length).toBeGreaterThan(0);
+    expect(screen.queryByTestId('nothing-to-claim')).toBeNull();
+    expect(
+      screen.getByText('No verified claim is ready. Some epochs could not be quoted.'),
+    ).toBeInTheDocument();
   });
 
   it('says nothing is left when no epoch has an effect, without a claim button', () => {

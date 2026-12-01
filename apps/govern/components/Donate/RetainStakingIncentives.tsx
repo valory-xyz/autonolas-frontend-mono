@@ -46,6 +46,9 @@ export const notifyRetainNotice = (notice: RetainNotice) => {
           : 'Finish it in your wallet first.',
       );
       return;
+    case 'settled-elsewhere':
+      notifyWarning('The earlier wallet request has settled. Review the refreshed preview.');
+      return;
     case 'wallet-rejected':
       notifyWarning('Retain cancelled in your wallet');
       return;

@@ -1,0 +1,161 @@
+import type { Address, Hex, PublicClient } from 'viem';
+
+import type { TransactionIdentity } from 'store/govern';
+
+import { readTransactionResolution } from './pending-transaction';
+
+export type SharedWalletRequest = {
+  id: string;
+  hash?: Hex;
+  transaction?: TransactionIdentity;
+};
+
+const changeEvent = 'govern-wallet-request-changed';
+const keyFor = (account: Address) => `govern.wallet-request.v1:${account.toLowerCase()}`;
+
+export const walletRequestSnapshot = (account?: Address): string | null => {
+  if (!account || typeof window === 'undefined') return null;
+  try {
+    return window.localStorage.getItem(keyFor(account));
+  } catch {
+    return null;
+  }
+};
+
+export const subscribeWalletRequests = (listener: () => void) => {
+  window.addEventListener(changeEvent, listener);
+  window.addEventListener('storage', listener);
+  return () => {
+    window.removeEventListener(changeEvent, listener);
+    window.removeEventListener('storage', listener);
+  };
+};
+
+export const parseWalletRequest = (value: string | null): SharedWalletRequest | null => {
+  if (value === null) return null;
+  const entry: SharedWalletRequest = JSON.parse(value);
+  if (!entry || typeof entry.id !== 'string') throw new Error('Invalid pending wallet request');
+  return entry;
+};
+
+const read = (account: Address) => parseWalletRequest(window.localStorage.getItem(keyFor(account)));
+
+const save = (account: Address, entry: SharedWalletRequest | null) => {
+  const key = keyFor(account);
+  if (entry) window.localStorage.setItem(key, JSON.stringify(entry));
+  else window.localStorage.removeItem(key);
+  window.dispatchEvent(new Event(changeEvent));
+};
+
+const coordinationError = 'Unable to verify pending wallet requests across tabs in this browser.';
+
+type GuardedSend<T> =
+  | { kind: 'sent'; hash: Hex; id: string; validated: T }
+  | { kind: 'busy'; hash?: Hex }
+  | { kind: 'settled-elsewhere' }
+  | { kind: 'cancelled' };
+
+type SendOptions<T> = {
+  account: Address;
+  client: Pick<PublicClient, 'getTransaction' | 'getTransactionCount' | 'getTransactionReceipt'>;
+  validate: () => Promise<T | null>;
+  canSend: () => boolean;
+  send: (validated: T) => Promise<Hex>;
+  wasRejected: (error: unknown) => boolean;
+};
+
+/**
+ * The browser lock protects admission and covers an unanswered wallet prompt. Once the prompt
+ * returns, the durable entry keeps other tabs blocked until the transaction can be reconciled.
+ */
+export const sendGuardedWalletRequest = <T>({
+  account,
+  client,
+  validate,
+  canSend,
+  send,
+  wasRejected,
+}: SendOptions<T>): Promise<GuardedSend<T>> => {
+  if (!window.navigator.locks) return Promise.reject(new Error(coordinationError));
+  return window.navigator.locks.request(keyFor(account), { ifAvailable: true }, async (lock) => {
+    if (!lock) return { kind: 'busy' };
+    const pending = read(account);
+    if (pending) {
+      if (!pending.hash) return { kind: 'busy' };
+      const resolution = await readTransactionResolution(client, pending.hash, pending.transaction);
+      if (resolution.kind !== 'pending') {
+        save(account, null);
+        return { kind: 'settled-elsewhere' };
+      }
+      if (!pending.transaction && resolution.transaction) {
+        save(account, { ...pending, transaction: resolution.transaction });
+      }
+      return { kind: 'busy', hash: pending.hash };
+    }
+
+    const validated = canSend() ? await validate() : null;
+    if (validated === null || !canSend()) return { kind: 'cancelled' };
+    const id = window.crypto.randomUUID();
+    save(account, { id });
+    let hash: Hex;
+    try {
+      hash = await send(validated);
+    } catch (error) {
+      // An ambiguous wallet or RPC error can hide a broadcast. Only a wallet rejection proves
+      // that the request can be cleared without the user checking the wallet.
+      if (wasRejected(error)) save(account, null);
+      throw error;
+    }
+    try {
+      save(account, { id, hash });
+    } catch (error) {
+      // The initial entry still prevents another request. Keep processing the known hash.
+      console.error('Could not save the wallet transaction hash', error);
+    }
+    return { kind: 'sent', hash, id, validated };
+  });
+};
+
+export const recordSharedWalletTransaction = async (
+  account: Address,
+  expected: { hash: Hex; id: string },
+  transaction: TransactionIdentity,
+) => {
+  try {
+    await window.navigator.locks?.request(keyFor(account), () => {
+      const current = read(account);
+      if (current?.id === expected.id) {
+        save(account, { ...current, hash: expected.hash, transaction });
+      }
+    });
+  } catch (error) {
+    console.error('Could not save wallet transaction details', error);
+  }
+};
+
+export const settleSharedWalletRequest = async (
+  account: Address,
+  expected: { hash: Hex; id?: string },
+) => {
+  try {
+    await window.navigator.locks?.request(keyFor(account), () => {
+      const current = read(account);
+      if (current && (current.hash === expected.hash || current.id === expected.id)) {
+        save(account, null);
+      }
+    });
+  } catch (error) {
+    console.error('Could not clear the settled wallet request', error);
+  }
+};
+
+export const clearUnansweredWalletRequest = (account: Address, id: string) => {
+  if (!window.navigator.locks) return Promise.resolve(false);
+  return window.navigator.locks.request(keyFor(account), { ifAvailable: true }, (lock) => {
+    if (!lock) return false;
+    const current = read(account);
+    if (!current || current.id !== id || current.hash) return false;
+    save(account, null);
+    return true;
+  });
+};

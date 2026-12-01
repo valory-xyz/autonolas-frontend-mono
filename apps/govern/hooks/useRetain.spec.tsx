@@ -11,6 +11,8 @@ import {
   WaitForTransactionReceiptTimeoutError,
 } from 'viem';
 
+import { installSharedWalletTestBrowser } from 'common-util/functions/shared-wallet-request.test-utils';
+
 import { governReducer, setPendingRetain } from 'store/govern';
 import type { RetainEpoch, RetainState } from 'common-util/functions/retain';
 
@@ -91,6 +93,7 @@ const setup = async () => {
 const pending = () => store.getState().govern.pendingRetains[ACCOUNT];
 
 beforeEach(() => {
+  installSharedWalletTestBrowser();
   jest.clearAllMocks();
   jest.useRealTimers();
   jest.spyOn(console, 'error').mockImplementation(() => undefined);
@@ -366,7 +369,7 @@ describe('useRetain flow', () => {
     await act(() => result.current.retain());
 
     expect(result.current.canDismissPendingRetain).toBe(false);
-    act(() => result.current.dismissPendingRetain());
+    await act(() => result.current.dismissPendingRetain());
     expect(pending()).toMatchObject({ status: 'unconfirmed', hash: HASH });
   });
 
@@ -474,7 +477,7 @@ describe('useRetain across reloads (review B7)', () => {
 
     expect(pending()).toMatchObject({ status: 'sending' });
     expect(result.current.canDismissPendingRetain).toBe(true);
-    act(() => result.current.dismissPendingRetain());
+    await act(() => result.current.dismissPendingRetain());
     expect(pending()).toBeUndefined();
   });
 });

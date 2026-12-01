@@ -25,6 +25,15 @@ import {
   readTransactionResolution,
 } from 'common-util/functions/pending-transaction';
 
+import {
+  clearUnansweredWalletRequest,
+  recordSharedWalletTransaction,
+  sendGuardedWalletRequest,
+  settleSharedWalletRequest,
+} from 'common-util/functions/shared-wallet-request';
+
+import { useSharedWalletRequest } from './useSharedWalletRequest';
+
 export const RETAIN_QUERY_KEY = ['govern', 'retain-state'] as const;
 /** Long enough for a congested mainnet; past it the tx is reported as still pending, not resent. */
 export const RETAIN_RECEIPT_TIMEOUT_MS = 20 * 60 * 1000;
@@ -50,6 +59,7 @@ export type RetainNotice =
   | { kind: 'preview-changed'; before: RetainTransaction | null; after: RetainTransaction | null }
   | { kind: 'already-in-flight'; hash?: Hex }
   | { kind: 'wallet-rejected' }
+  | { kind: 'settled-elsewhere' }
   | { kind: 'nonce-consumed'; hash: Hex }
   | { kind: 'still-pending'; hash: Hex }
   | { kind: 'reverted'; hash: Hex }
@@ -125,7 +135,8 @@ export const useRetain = ({
   const pending = useAppSelector((state) =>
     account ? state.govern.pendingRetains[account] : undefined,
   );
-  const pendingHash = pending && 'hash' in pending ? pending.hash : undefined;
+  const sharedRequest = useSharedWalletRequest(account);
+  const pendingHash = pending && 'hash' in pending ? pending.hash : sharedRequest?.hash;
   /** The preview the user saw, and the one a recheck found instead, until they retain again. */
   const [revision, setRevision] = useState<{
     before: RetainTransaction | null;
@@ -193,6 +204,7 @@ export const useRetain = ({
         return;
       }
       isActive = false;
+      await settleSharedWalletRequest(account, { hash });
       dispatch(setPendingRetain({ account, pending: null }));
       if (resolution.kind === 'nonce-consumed') {
         latestNotice.current({ kind: 'nonce-consumed', hash });
@@ -243,57 +255,79 @@ export const useRetain = ({
         return;
       }
 
-      // Re-read the cursor and the expected return after the simulation, right before dispatch:
-      // another retain, or an epoch change, may have moved them since the preview was shown.
-      let fresh;
-      let freshError: unknown = null;
-      try {
-        // An in-flight modal poll could otherwise supply an older cursor for this check.
-        fresh = await readRetainState(account);
-      } catch (readError) {
-        freshError = readError;
-      }
-      if (cancelled()) {
-        write(null);
-        return;
-      }
-      if (fresh) queryClient.setQueryData(queryKey, fresh);
-      const freshAvailability = getRetainAvailability(fresh, freshError);
-      if (freshAvailability.status !== 'available' || !fresh) {
-        write(null);
-        onNotice({
-          kind: 'unavailable',
-          reason: 'reason' in freshAvailability ? freshAvailability.reason : 'Unavailable',
-        });
-        return;
-      }
-      const next = previewRetain(fresh).transactions[0] ?? null;
-      if (!sameTransaction(shown, next)) {
-        write(null);
-        if (mountedRef.current) setRevision({ before: shown, after: next });
-        onNotice({ kind: 'preview-changed', before: shown, after: next });
-        return;
-      }
-      // `next` equals `shown`, which is non-null here.
-      const expected = toExpectation(next as RetainTransaction);
-
       const publicClient = getPublicClient(wagmiConfig, { chainId: MAINNET_CHAIN_ID });
       if (!publicClient) throw new Error('No Ethereum mainnet client is configured');
 
-      if (mountedRef.current) setPhase('sending');
-      liveWalletRequests.add(account);
-      write({ status: 'sending', expected });
-      try {
-        hash = await writeContract(wagmiConfig, request);
-      } finally {
-        liveWalletRequests.delete(account);
+      const validate = async () => {
+        // Read independently of the modal poll so an older in-flight read cannot supply the cursor.
+        let fresh;
+        let freshError: unknown = null;
+        try {
+          fresh = await readRetainState(account);
+        } catch (readError) {
+          freshError = readError;
+        }
+        if (cancelled()) return null;
+        if (fresh) queryClient.setQueryData(queryKey, fresh);
+
+        const availability = getRetainAvailability(fresh, freshError);
+        if (availability.status !== 'available' || !fresh) {
+          onNotice({
+            kind: 'unavailable',
+            reason: 'reason' in availability ? availability.reason : 'Unavailable',
+          });
+          return null;
+        }
+        const next = previewRetain(fresh).transactions[0];
+        if (!next || !sameTransaction(shown, next)) {
+          if (mountedRef.current) setRevision({ before: shown, after: next ?? null });
+          onNotice({ kind: 'preview-changed', before: shown, after: next ?? null });
+          return null;
+        }
+
+        return toExpectation(next);
+      };
+      const sent = await sendGuardedWalletRequest({
+        account,
+        client: publicClient,
+        validate,
+        canSend: () => !cancelled(),
+        wasRejected: (error) => toClaimError(error).kind === 'wallet-rejected',
+        send: async (expected) => {
+          if (mountedRef.current) setPhase('sending');
+          liveWalletRequests.add(account);
+          write({ status: 'sending', expected });
+          try {
+            return await writeContract(wagmiConfig, request);
+          } finally {
+            liveWalletRequests.delete(account);
+          }
+        },
+      });
+      if (sent.kind !== 'sent') {
+        write(null);
+        if (sent.kind === 'settled-elsewhere') {
+          onNotice({ kind: 'settled-elsewhere' });
+          await refreshReportingFailure();
+        } else if (sent.kind === 'busy') {
+          onNotice({ kind: 'already-in-flight', hash: sent.hash });
+        }
+        return;
       }
+      hash = sent.hash;
+      const expected = sent.validated;
       write({ status: 'waiting', hash, expected });
       const sentHash = hash;
       void readTransactionIdentity(publicClient, sentHash)
         .then((transaction) => {
-          if (transaction)
+          if (transaction) {
             dispatch(recordTransactionIdentity({ account, hash: sentHash, transaction }));
+            void recordSharedWalletTransaction(
+              account,
+              { id: sent.id, hash: sentHash },
+              transaction,
+            );
+          }
         })
         .catch((error: unknown) =>
           console.error(`Could not read retain transaction ${sentHash}`, error),
@@ -315,6 +349,7 @@ export const useRetain = ({
         onNotice({ kind: 'still-pending', hash });
         return;
       }
+      await settleSharedWalletRequest(account, { hash, id: sent.id });
       write(null);
       const notRetained = getUnclaimedReason(receipt, replacedReason);
       if (notRetained) {
@@ -344,14 +379,28 @@ export const useRetain = ({
     }
   };
 
-  // Only a hashless wallet request orphaned by a reload can be cleared manually.
+  // Only a hashless wallet request can be cleared manually. The shared lock also checks that
+  // a wallet prompt is not still active in another tab.
   const canDismissPendingRetain =
-    !!account && pending?.status === 'sending' && !liveWalletRequests.has(account);
+    !!account &&
+    !sharedRequest?.hash &&
+    !liveWalletRequests.has(account) &&
+    (pending?.status === 'sending' || (!!sharedRequest && !pending));
 
-  const dismissPendingRetain = () => {
-    if (account && canDismissPendingRetain) {
-      dispatch(setPendingRetain({ account, pending: null }));
+  const dismissPendingRetain = async () => {
+    if (!account || !canDismissPendingRetain) return;
+    if (sharedRequest) {
+      try {
+        if (!(await clearUnansweredWalletRequest(account, sharedRequest.id))) {
+          onNotice({ kind: 'already-in-flight' });
+          return;
+        }
+      } catch (error) {
+        onNotice({ kind: 'other', message: getErrorMessage(error) });
+        return;
+      }
     }
+    dispatch(setPendingRetain({ account, pending: null }));
   };
 
   return {

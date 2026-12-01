@@ -43,6 +43,15 @@ import {
   readTransactionResolution,
 } from 'common-util/functions/pending-transaction';
 
+import {
+  clearUnansweredWalletRequest,
+  recordSharedWalletTransaction,
+  sendGuardedWalletRequest,
+  settleSharedWalletRequest,
+} from 'common-util/functions/shared-wallet-request';
+
+import { useSharedWalletRequest } from './useSharedWalletRequest';
+
 /** Long enough for a congested mainnet; past it the tx is reported as still pending, not resent. */
 export const RECEIPT_TIMEOUT_MS = 20 * 60 * 1000;
 /** How often an unconfirmed claim's receipt is looked up again while the modal is open. */
@@ -112,6 +121,8 @@ export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatc
   const store = useStore<RootState>();
   const [phase, setPhase] = useState<'idle' | 'preparing' | 'sending'>('idle');
   const mountedRef = useRef(true);
+  const activeAccount = useRef(account);
+  activeAccount.current = account;
   const ownRuns = useRef(new Set<number>());
   const [prepared, setPreparedState] = useState<PreparedClaim | null>(null);
   const preparedRef = useRef<{ claim: PreparedClaim; request: PreparedRequest } | null>(null);
@@ -128,7 +139,8 @@ export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatc
   const pendingClaims =
     useAppSelector((state) => (account ? state.govern.pendingClaims[account] : undefined)) ??
     NO_PENDING_CLAIMS;
-  const pendingHash = pendingClaims.find(isSent)?.hash;
+  const sharedRequest = useSharedWalletRequest(account);
+  const pendingHash = pendingClaims.find(isSent)?.hash ?? sharedRequest?.hash;
   const unconfirmed = pendingClaims.filter(isSent).filter(({ status }) => status === 'unconfirmed');
   const unconfirmedKey = unconfirmed
     .map(({ run, hash, transaction }) => `${run}:${hash}:${transaction?.nonce ?? ''}`)
@@ -212,6 +224,7 @@ export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatc
         return;
       }
       settled.add(run);
+      await settleSharedWalletRequest(account, { hash });
       if (resolution.kind === 'nonce-consumed') {
         setPending(account, run, null);
         latestProps.current.onNotice({ kind: 'nonce-consumed', hash });
@@ -284,9 +297,11 @@ export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatc
     if (!isContractRevert(error)) return toClaimError(error);
     console.error('Claim simulation reverted', error);
     try {
-      const { steps, change } = await refreshBatches();
+      const { steps, change, isComplete } = await refreshBatches();
       if (change === 'concurrent') {
-        return steps.length === 0 ? { kind: 'nothing-to-claim' } : { kind: 'claims-changed' };
+        return steps.length === 0 && isComplete
+          ? { kind: 'nothing-to-claim' }
+          : { kind: 'claims-changed' };
       }
     } catch (refreshError) {
       // The revert is reported as is: the refresh error would hide what failed.
@@ -378,36 +393,61 @@ export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatc
       const publicClient = getPublicClient(wagmiConfig, { chainId: MAINNET_CHAIN_ID });
       if (!publicClient) throw new Error('No Ethereum mainnet client is configured');
 
-      const cursorsCurrent = await areClaimCursorsCurrent(fresh.quotes);
-      if (token !== prepareToken.current) {
-        writeOwnEntry(null);
-        return;
-      }
-      if (!cursorsCurrent) {
-        writeOwnEntry(null);
-        setPrepared(null);
-        onNotice({ kind: 'claims-changed' });
-        await refreshReportingFailure();
-        return;
-      }
-
-      // The end of each prepared window: where this claim, once mined, leaves each cursor.
+      let cursorsChanged = false;
       const claimedThrough = claimedThroughOfPrepared(freshSummary);
-      setPrepared(null);
-      if (mountedRef.current) setPhase('sending');
-      liveWalletRequests.add(run);
-      writeOwnEntry({ status: 'sending', claimedThrough });
-      try {
-        hash = await writeContract(wagmiConfig, fresh.request);
-      } finally {
-        liveWalletRequests.delete(run);
+      const sent = await sendGuardedWalletRequest({
+        account,
+        client: publicClient,
+        validate: async () => {
+          cursorsChanged = !(await areClaimCursorsCurrent(fresh.quotes));
+          return cursorsChanged ? null : true;
+        },
+        canSend: () => token === prepareToken.current && activeAccount.current === account,
+        wasRejected: (error) => toClaimError(error).kind === 'wallet-rejected',
+        send: async () => {
+          setPrepared(null);
+          if (mountedRef.current) setPhase('sending');
+          liveWalletRequests.add(run);
+          writeOwnEntry({ status: 'sending', claimedThrough });
+          try {
+            return await writeContract(wagmiConfig, fresh.request);
+          } finally {
+            liveWalletRequests.delete(run);
+          }
+        },
+      });
+      if (sent.kind !== 'sent') {
+        writeOwnEntry(null);
+        if (
+          token === prepareToken.current &&
+          (sent.kind === 'settled-elsewhere' || cursorsChanged)
+        ) {
+          setPrepared(null);
+          onNotice({ kind: 'claims-changed' });
+          await refreshReportingFailure();
+        } else if (sent.kind === 'busy') {
+          onNotice({
+            kind: 'already-in-flight',
+            message: sent.hash
+              ? stillPendingMessage(sent.hash)
+              : 'A wallet request for this account is already in progress.',
+          });
+        }
+        return;
       }
+      hash = sent.hash;
       writeOwnEntry({ status: 'waiting', hash, claimedThrough });
       const sentHash = hash;
       void readTransactionIdentity(publicClient, sentHash)
         .then((transaction) => {
-          if (transaction)
+          if (transaction) {
             dispatch(recordTransactionIdentity({ account, hash: sentHash, transaction }));
+            void recordSharedWalletTransaction(
+              account,
+              { id: sent.id, hash: sentHash },
+              transaction,
+            );
+          }
         })
         .catch((error: unknown) =>
           console.error(`Could not read claim transaction ${sentHash}`, error),
@@ -434,6 +474,7 @@ export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatc
         });
         return;
       }
+      await settleSharedWalletRequest(account, { hash, id: sent.id });
       const notClaimed = getUnclaimedReason(receipt, replacedReason);
       if (notClaimed) {
         writeOwnEntry(null);
@@ -470,11 +511,27 @@ export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatc
   const dismissable = pendingClaims.filter(
     (entry) => entry.status === 'sending' && !liveWalletRequests.has(entry.run),
   );
-  const canDismissPendingClaim = dismissable.length > 0;
+  const canDismissPendingClaim =
+    !sharedRequest?.hash &&
+    (dismissable.length > 0 || (!!sharedRequest && pendingClaims.length === 0));
 
   /** Clear a hashless request after the user checks it in their wallet. */
-  const dismissPendingClaim = () => {
-    if (!account) return;
+  const dismissPendingClaim = async () => {
+    if (!account || !canDismissPendingClaim) return;
+    if (sharedRequest) {
+      try {
+        if (!(await clearUnansweredWalletRequest(account, sharedRequest.id))) {
+          onNotice({
+            kind: 'already-in-flight',
+            message: 'A wallet request for this account is already in progress.',
+          });
+          return;
+        }
+      } catch (error) {
+        onNotice(toClaimError(error));
+        return;
+      }
+    }
     dismissable.forEach(({ run }) => setPending(account, run, null));
   };
 

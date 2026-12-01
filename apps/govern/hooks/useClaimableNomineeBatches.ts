@@ -151,7 +151,8 @@ export const useClaimableNomineesBatches = () => {
     queryClient.setQueryData(queryKey, fresh);
     dispatch(pruneOwnClaims(freshCursors));
     setRefreshCount((count) => count + 1);
-    return { steps: buildPlanFromInputs(fresh, readOwnClaims()).steps, change };
+    const rebuilt = buildPlanFromInputs(fresh, readOwnClaims());
+    return { steps: rebuilt.steps, isComplete: rebuilt.isComplete, change };
   }, [account, queryClient, queryKey, readOwnClaims, dispatch]);
 
   return {
