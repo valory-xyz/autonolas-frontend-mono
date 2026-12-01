@@ -1,4 +1,4 @@
-import { estimateFeesPerGas, readContracts, simulateContract } from '@wagmi/core';
+import { estimateFeesPerGas, getBlock, readContracts, simulateContract } from '@wagmi/core';
 import {
   type Address,
   type Hex,
@@ -98,10 +98,14 @@ const decodeCallRevert = (abi: Parameters<typeof decodeErrorResult>[0]['abi'], d
   }
 };
 
-export const readChainStates = async (chainIds: number[]): Promise<ChainState[]> => {
+export const readChainStates = async (
+  chainIds: number[],
+  blockNumber?: bigint,
+): Promise<ChainState[]> => {
   const [processors, withheldAmounts] = await Promise.all([
     readContracts(wagmiConfig, {
       allowFailure: false,
+      blockNumber,
       contracts: chainIds.map((chainId) => ({
         ...dispenserParams,
         functionName: 'mapChainIdDepositProcessors' as const,
@@ -110,6 +114,7 @@ export const readChainStates = async (chainIds: number[]): Promise<ChainState[]>
     }),
     readContracts(wagmiConfig, {
       allowFailure: false,
+      blockNumber,
       contracts: chainIds.map((chainId) => ({
         ...dispenserParams,
         functionName: 'mapChainIdWithheldAmounts' as const,
@@ -128,6 +133,7 @@ export const readChainStates = async (chainIds: number[]): Promise<ChainState[]>
 
   const bridgingDecimals = await readContracts(wagmiConfig, {
     allowFailure: false,
+    blockNumber,
     contracts: processors.map((processor) => ({
       address: processor,
       abi: DEPOSIT_PROCESSOR_ABI,
@@ -162,6 +168,7 @@ const readTargetQuotes = async (
   states: ChainState[],
   account: Address,
   numClaimedEpochs: bigint,
+  blockNumber?: bigint,
 ): Promise<TargetQuote[][]> => {
   const calls = chainIds.flatMap((chainId, i) =>
     stakingTargets[i].flatMap((target) => [
@@ -202,6 +209,7 @@ const readTargetQuotes = async (
     functionName: 'aggregate3',
     args: [calls],
     account,
+    blockNumber,
   });
 
   const callResults: readonly { success: boolean; returnData: Hex }[] = result;
@@ -251,7 +259,7 @@ const readTargetQuotes = async (
  * only the first target (in chain, then target, order) returns it; the view quotes above count it
  * for every target. The duplicates' amounts are read and taken off, as the contract would.
  */
-const dedupeZeroWeightReturns = async (quotes: TargetQuote[][]) => {
+const dedupeZeroWeightReturns = async (quotes: TargetQuote[][], blockNumber?: bigint) => {
   const seen = new Set<number>();
   const duplicates: { chain: number; target: number; epoch: number }[] = [];
   quotes.forEach((chain, c) =>
@@ -265,6 +273,7 @@ const dedupeZeroWeightReturns = async (quotes: TargetQuote[][]) => {
   if (duplicates.length === 0) return quotes;
   const points = await readContracts(wagmiConfig, {
     allowFailure: false,
+    blockNumber,
     contracts: duplicates.map(({ epoch }) => ({
       address: TOKENOMICS_ADDRESS,
       abi: TOKENOMICS.abi,
@@ -290,11 +299,13 @@ export const quoteChainClaims = async (
   batch: ClaimBatch,
   account: Address,
   numClaimedEpochs: bigint,
+  blockNumber?: bigint,
 ): Promise<ChainClaimQuote[]> => {
   const [chainIds, stakingTargets] = batch;
-  const states = await readChainStates(chainIds);
+  const states = await readChainStates(chainIds, blockNumber);
   const targetQuotes = await dedupeZeroWeightReturns(
-    await readTargetQuotes(batch, states, account, numClaimedEpochs),
+    await readTargetQuotes(batch, states, account, numClaimedEpochs, blockNumber),
+    blockNumber,
   );
   const incentives = targetQuotes.map((chain) => chain.map((q) => q.incentive));
 
@@ -349,16 +360,19 @@ export const quoteChainClaims = async (
 };
 
 /**
- * Quotes the batch, simulates the exact claim the wallet will be asked to sign, and sizes its gas.
- * The estimate runs the claim again, so a claim that moved meanwhile reverts here too. Returns
- * the batch it simulated, which is the one a confirmed claim records.
+ * Quotes the batch and simulates the wallet request against the same mainnet block. The
+ * signing flow rechecks live cursors after preparation because the contract uses them at execution.
  */
 export const prepareClaim = async (
   batch: ClaimBatch,
   account: Address,
   numClaimedEpochs: bigint,
 ) => {
-  const quotes = await quoteChainClaims(batch, account, numClaimedEpochs);
+  const { number: blockNumber } = await getBlock(wagmiConfig, {
+    chainId: MAINNET_CHAIN_ID,
+    blockTag: 'latest',
+  });
+  const quotes = await quoteChainClaims(batch, account, numClaimedEpochs, blockNumber);
   const params = {
     ...dispenserParams,
     functionName: 'claimStakingIncentivesBatch' as const,
@@ -372,8 +386,9 @@ export const prepareClaim = async (
     value: quotes.reduce((sum, { value }) => sum + value, BigInt(0)),
     account,
   };
-  const { request } = await simulateContract(wagmiConfig, params);
-  const gas = await estimateGasWithBuffer(wagmiConfig, params);
+  const simulation = { ...params, blockNumber };
+  await simulateContract(wagmiConfig, simulation);
+  const gas = await estimateGasWithBuffer(wagmiConfig, simulation);
   // An upper bound for the gas fee, shown before signing; the wallet sets the final fee.
   const maxFeePerGas = await estimateFeesPerGas(wagmiConfig, { chainId: MAINNET_CHAIN_ID })
     .then((fees) => fees.maxFeePerGas ?? null)
@@ -387,7 +402,29 @@ export const prepareClaim = async (
     maxFeePerGas,
     maxGasCost: maxFeePerGas === null ? null : gas * maxFeePerGas,
   };
-  return { quotes, batch, numClaimedEpochs, fees, request: { ...request, gas } };
+  return { quotes, batch, numClaimedEpochs, fees, request: { ...params, gas } };
+};
+
+/** Fails closed if any target's cursor changed between preparation and wallet dispatch. */
+export const areClaimCursorsCurrent = async (quotes: ChainClaimQuote[]): Promise<boolean> => {
+  const targets = quotes.flatMap(({ chainId, targets, fromEpochs }) =>
+    targets.map((target, i) => ({
+      hash: getNomineeHash(target, chainId) as Hex,
+      expectedCursor: BigInt(fromEpochs[i]),
+    })),
+  );
+  const cursors = await readContracts(wagmiConfig, {
+    allowFailure: false,
+    blockTag: 'latest',
+    contracts: targets.map(({ hash }) => ({
+      ...dispenserParams,
+      functionName: 'mapLastClaimedStakingEpochs' as const,
+      args: [hash] as const,
+    })),
+  });
+  return (
+    targets.length > 0 && targets.every(({ expectedCursor }, i) => cursors[i] === expectedCursor)
+  );
 };
 
 export type PreparedFees = {

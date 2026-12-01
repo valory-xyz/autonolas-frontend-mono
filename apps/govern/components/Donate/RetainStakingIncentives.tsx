@@ -29,12 +29,6 @@ export const notifyRetainNotice = (notice: RetainNotice) => {
         );
       }
       return;
-    case 'reconciled-by-cursor':
-      notifyWarning(
-        'An earlier retain was settled',
-        `Its receipt was not found, but epochs up to ${notice.toEpoch - 1} are now processed. Retain is available again.`,
-      );
-      return;
     case 'unavailable':
       notifyWarning('Retain not sent', notice.reason);
       return;
@@ -54,6 +48,12 @@ export const notifyRetainNotice = (notice: RetainNotice) => {
       return;
     case 'wallet-rejected':
       notifyWarning('Retain cancelled in your wallet');
+      return;
+    case 'nonce-consumed':
+      notifyWarning(
+        'The earlier retain can no longer be included',
+        `No receipt was found for ${notice.hash}. The sender’s nonce has already been used.`,
+      );
       return;
     case 'still-pending':
       notifyWarning(
@@ -85,6 +85,7 @@ export const RetainModal = ({ onClose }: { onClose: () => void }) => {
     availability,
     preview,
     retain,
+    cancelPreparation,
     pendingHash,
     canDismissPendingRetain,
     dismissPendingRetain,
@@ -93,8 +94,12 @@ export const RetainModal = ({ onClose }: { onClose: () => void }) => {
   } = useRetain({ onNotice: notifyRetainNotice, poll: true });
 
   const next = preview?.transactions[0];
+  const close = () => {
+    cancelPreparation();
+    onClose();
+  };
   return (
-    <Modal title="Retain staking incentives" open width={720} footer={null} onCancel={onClose}>
+    <Modal title="Retain staking incentives" open width={720} footer={null} onCancel={close}>
       <Flex vertical gap={16}>
         <Paragraph type="secondary" style={{ marginBottom: 0 }}>
           Voting power left unallocated goes to the retainer. Calling retain() returns the
@@ -103,13 +108,16 @@ export const RetainModal = ({ onClose }: { onClose: () => void }) => {
         </Paragraph>
 
         {pendingHash && (
+          <Text type="warning">{`Transaction ${pendingHash} is still pending.`}</Text>
+        )}
+        {canDismissPendingRetain && (
           <Space size={8} wrap>
-            <Text type="warning">{`Transaction ${pendingHash} is still pending.`}</Text>
-            {canDismissPendingRetain && (
-              <Button size="small" onClick={dismissPendingRetain}>
-                Dismiss
-              </Button>
-            )}
+            <Text type="warning">
+              Check your wallet for the earlier request before clearing it.
+            </Text>
+            <Button size="small" onClick={dismissPendingRetain}>
+              Clear unanswered request
+            </Button>
           </Space>
         )}
 

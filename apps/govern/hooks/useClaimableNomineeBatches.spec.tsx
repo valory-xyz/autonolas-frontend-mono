@@ -136,21 +136,22 @@ describe('useClaimableNomineesBatches plan', () => {
     expect(result.current.plan?.incentive).toBe(BigInt(5) * E);
   });
 
-  // Regression (review B7): a claim left by a reload is reconciled from fresh cursors.
-  it('settles a persisted claim once the loaded cursors show its window processed', async () => {
+  it('keeps a pending hash when an independent claim has already moved the cursor', async () => {
     store.dispatch(
       setPendingClaim({
         account: ACCOUNT,
         run: 1,
-        pending: { status: 'sending', claimedThrough: { [KA]: 41 } },
+        pending: { status: 'unconfirmed', hash: '0xa', claimedThrough: { [KA]: 41 } },
       }),
     );
     mockReadInputs.mockResolvedValue(inputs([{ target: A, cursor: 41, values: [0, 5] }]));
 
     await setup();
 
-    expect(store.getState().govern.pendingClaims[ACCOUNT]).toBeUndefined();
-    expect(store.getState().govern.ownClaimedThrough).toEqual({ [KA]: 41 });
+    expect(store.getState().govern.pendingClaims[ACCOUNT]).toMatchObject([
+      { status: 'unconfirmed', hash: '0xa' },
+    ]);
+    expect(store.getState().govern.ownClaimedThrough).toEqual({});
   });
 
   it('keeps a persisted claim (and so refuses new ones) while its window is not processed', async () => {

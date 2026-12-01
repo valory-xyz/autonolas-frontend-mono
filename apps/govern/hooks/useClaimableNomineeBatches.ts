@@ -3,7 +3,7 @@ import { useStore } from 'react-redux';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useAccount } from 'wagmi';
 
-import { pruneOwnClaims, reconcilePendingClaims } from 'store/govern';
+import { pruneOwnClaims } from 'store/govern';
 import { type RootState, useAppDispatch } from 'store/index';
 import { getErrorMessage } from 'libs/util-functions/src';
 
@@ -130,13 +130,6 @@ export const useClaimableNomineesBatches = () => {
   const builtFrom = useRef(inputs ?? null);
   builtFrom.current = inputs ?? null;
 
-  // A claim sent before a reload (or whose receipt was never seen) is settled once fresh cursors
-  // show its windows processed; until then it keeps further claims refused.
-  useEffect(() => {
-    if (account && inputs)
-      dispatch(reconcilePendingClaims({ account, cursors: cursorsOf(inputs) }));
-  }, [account, inputs, dispatch]);
-
   /**
    * Re-reads the limits, the cursors and the historical quotes, and rebuilds the plan. Throws
    * when a read fails, so a failed refresh never reads as "nothing left to claim".
@@ -156,7 +149,6 @@ export const useClaimableNomineesBatches = () => {
     );
     builtFrom.current = fresh;
     queryClient.setQueryData(queryKey, fresh);
-    dispatch(reconcilePendingClaims({ account, cursors: freshCursors }));
     dispatch(pruneOwnClaims(freshCursors));
     setRefreshCount((count) => count + 1);
     return { steps: buildPlanFromInputs(fresh, readOwnClaims()).steps, change };

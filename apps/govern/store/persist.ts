@@ -20,9 +20,8 @@ const browserStorage = (): Storage | null => {
 /**
  * Normalises what was in flight at the last save. A claim still `preparing` never reached the
  * wallet, so it is dropped. A `waiting` one lost its receipt wait with the page, so it becomes
- * `unconfirmed` and is reconciled (receipt lookup, or cursors) before anything else is sent. A
- * `sending` one may have been signed without a hash being recorded: it stays and blocks claims
- * until the cursors show it mined or the user dismisses it.
+ * `unconfirmed` and is reconciled by transaction receipt. A `sending` entry with no recorded
+ * hash blocks further sends until the user checks the earlier request in their wallet.
  */
 export const normalisePersisted = (raw: unknown): GovernPersistedState | null => {
   if (!raw || typeof raw !== 'object') return null;

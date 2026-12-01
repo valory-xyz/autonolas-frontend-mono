@@ -4,24 +4,24 @@ import { configureStore } from '@reduxjs/toolkit';
 import { act, renderHook } from '@testing-library/react';
 import {
   type Address,
+  TransactionNotFoundError,
   TransactionReceiptNotFoundError,
   WaitForTransactionReceiptTimeoutError,
 } from 'viem';
 
-import { governReducer } from 'store/govern';
+import { governReducer, setPendingClaim } from 'store/govern';
 import type { ClaimStep, CursorChange } from 'common-util/functions/claim-batches';
 import { nomineeKey } from 'common-util/functions/nominee-key';
 
 import {
   PENDING_RECEIPT_POLL_MS,
-  stillPendingMessage,
   useClaimStakingIncentivesBatch,
 } from './useClaimStakingIncentivesBatch';
 
 const ACCOUNT: Address = '0x00000000000000000000000000000000000000aa';
 const OTHER_ACCOUNT: Address = '0x00000000000000000000000000000000000000bb';
-const HASH = '0xhash';
-const OLD_HASH = '0xold';
+const HASH = '0xhash' as const;
+const OLD_HASH = '0xold' as const;
 
 const mockAccount: { current: Address | undefined } = { current: ACCOUNT };
 jest.mock('wagmi', () => ({
@@ -31,6 +31,8 @@ jest.mock('wagmi', () => ({
 const mockWriteContract = jest.fn();
 const mockWaitForTransactionReceipt = jest.fn();
 const mockGetTransactionReceipt = jest.fn();
+const mockGetTransaction = jest.fn();
+const mockGetTransactionCount = jest.fn();
 jest.mock('@wagmi/core', () => ({
   writeContract: (...args: unknown[]) => mockWriteContract(...args),
   getPublicClient: (...args: unknown[]) => mockGetPublicClient(...args),
@@ -39,11 +41,14 @@ const mockGetPublicClient = jest.fn();
 const mockPublicClient = {
   waitForTransactionReceipt: (...args: unknown[]) => mockWaitForTransactionReceipt(...args),
   getTransactionReceipt: (...args: unknown[]) => mockGetTransactionReceipt(...args),
+  getTransaction: (...args: unknown[]) => mockGetTransaction(...args),
+  getTransactionCount: (...args: unknown[]) => mockGetTransactionCount(...args),
 };
 jest.mock('common-util/config/wagmi', () => ({ wagmiConfig: {} }));
 
 class RevertError extends Error {}
 const mockPrepareClaim = jest.fn();
+const mockAreClaimCursorsCurrent = jest.fn();
 /**
  * While set, answers the first click (`prepareClaimForStep`) so `mockPrepareClaim` and its queued
  * answers apply to the re-simulation at confirmation, where the send-path guards run.
@@ -56,6 +61,7 @@ jest.mock('common-util/functions/staking-incentives-claim', () => ({
     .getUnclaimedReason,
   prepareClaim: (...args: unknown[]) =>
     mockPrepareOverride.current ? mockPrepareOverride.current(...args) : mockPrepareClaim(...args),
+  areClaimCursorsCurrent: (...args: unknown[]) => mockAreClaimCursorsCurrent(...args),
   isContractRevert: (error: unknown) => error instanceof RevertError,
   toClaimError: (error: Error) =>
     error.message === 'rejected'
@@ -198,6 +204,10 @@ describe('useClaimStakingIncentivesBatch', () => {
     mockAccount.current = ACCOUNT;
     jest.spyOn(console, 'error').mockImplementation(() => undefined);
     mockGetPublicClient.mockReturnValue(mockPublicClient);
+    mockGetTransaction.mockImplementation(({ hash }) =>
+      Promise.reject(new TransactionNotFoundError({ hash })),
+    );
+    mockAreClaimCursorsCurrent.mockResolvedValue(true);
     mockWriteContract.mockResolvedValue(HASH);
     mockWaitForTransactionReceipt.mockResolvedValue({ status: 'success' });
     mockGetTransactionReceipt.mockRejectedValue(
@@ -571,161 +581,44 @@ describe('useClaimStakingIncentivesBatch', () => {
       expect(pendingStatuses()).toEqual([]);
     });
 
-    it('lets a reopened modal dismiss a claim whose wallet never answered', async () => {
+    it('keeps a live wallet request guarded when the modal is reopened', async () => {
       mockPrepareClaim.mockResolvedValue(prepared(FIRST));
-      // The wallet prompt was closed without an answer: no hash ever comes back.
-      mockWriteContract.mockReturnValueOnce(new Promise(() => undefined));
+      const sign = signLater();
       const first = setup();
       await prepareOnly(first.result, FIRST);
+      let sending = Promise.resolve();
       await act(async () => {
-        first.result.current.confirmPreparedClaim();
+        sending = first.result.current.confirmPreparedClaim();
       });
-      // While this mount is still sending, the entry is not stale.
-      expect(first.result.current.canDismissPendingClaim).toBe(false);
       first.unmount();
 
       const reopened = setup();
-      expect(reopened.result.current.claimButtonState).not.toBe('idle');
-      expect(reopened.result.current.canDismissPendingClaim).toBe(true);
+      expect(reopened.result.current.canDismissPendingClaim).toBe(false);
       act(() => reopened.result.current.dismissPendingClaim());
-
-      expect(reopened.result.current.claimButtonState).toBe('idle');
-      // Dismissing a claim that was never sent leaves the list as it is.
-      expect(reopened.props.refetchClaimableBatches).not.toHaveBeenCalled();
       await reopened.claim();
-      expect(mockWriteContract).toHaveBeenCalledTimes(2);
+      expect(mockWriteContract).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        sign(HASH);
+        await sending;
+      });
+      expect(reopened.result.current.claimButtonState).toBe('idle');
     });
 
-    it('keeps a newer claim guarded when a dismissed one fails later', async () => {
-      mockPrepareClaim.mockResolvedValue(prepared(FIRST));
-      let rejectFirstWallet: (error: Error) => void = () => undefined;
-      mockWriteContract.mockReturnValueOnce(
-        new Promise((_, reject) => {
-          rejectFirstWallet = reject;
+    it('lets a user clear a hashless request restored after a page reload', async () => {
+      store.dispatch(
+        setPendingClaim({
+          account: ACCOUNT,
+          run: 1,
+          pending: { status: 'sending', claimedThrough: claimedThroughOf(FIRST) },
         }),
       );
-      const first = setup();
-      let firstClaim: Promise<void> = Promise.resolve();
-      await prepareOnly(first.result, FIRST);
-      await act(async () => {
-        firstClaim = first.result.current.confirmPreparedClaim();
-      });
-      first.unmount();
-      const reopened = setup();
-      act(() => reopened.result.current.dismissPendingClaim());
-      // The newer claim is still being prepared when the dismissed wallet request fails.
-      mockPrepareClaim.mockReturnValueOnce(new Promise(() => undefined));
-      await prepareOnly(reopened.result, FIRST);
-      await act(async () => {
-        reopened.result.current.confirmPreparedClaim();
-      });
+      const { result } = setup();
+      expect(result.current.canDismissPendingClaim).toBe(true);
+      act(() => result.current.dismissPendingClaim());
 
-      await act(async () => {
-        rejectFirstWallet(new Error('rejected'));
-        await firstClaim;
-      });
-
-      expect(pendingStatuses()).toEqual(['preparing']);
-      expect(reopened.result.current.claimButtonState).not.toBe('idle');
-    });
-
-    it('keeps a newer claim guarded when a dismissed one is signed and mined later', async () => {
-      mockPrepareClaim.mockResolvedValue(prepared(FIRST));
-      const signFirst = signLater();
-      // The dismissed claim mines at once; the newer one is still awaited.
-      mockWaitForTransactionReceipt.mockImplementation(({ hash }: { hash: string }) =>
-        hash === OLD_HASH ? Promise.resolve({ status: 'success' }) : new Promise(() => undefined),
-      );
-      const first = setup();
-      let firstClaim: Promise<void> = Promise.resolve();
-      await prepareOnly(first.result, FIRST);
-      await act(async () => {
-        firstClaim = first.result.current.confirmPreparedClaim();
-      });
-      first.unmount();
-      const reopened = setup();
-      act(() => reopened.result.current.dismissPendingClaim());
-      await prepareOnly(reopened.result, FIRST);
-      await act(async () => {
-        reopened.result.current.confirmPreparedClaim();
-      });
-      expect(pendingStatuses()).toEqual([`waiting ${HASH}`]);
-
-      await act(async () => {
-        signFirst(OLD_HASH);
-        await firstClaim;
-      });
-
-      expect(pendingStatuses()).toEqual([`waiting ${HASH}`]);
-      expect(reopened.result.current.claimButtonState).not.toBe('idle');
-    });
-
-    it('guards the hash of a dismissed claim that is signed anyway', async () => {
-      mockPrepareClaim.mockResolvedValue(prepared(FIRST));
-      const signFirst = signLater();
-      mockWaitForTransactionReceipt.mockReturnValue(new Promise(() => undefined));
-      const first = setup();
-      await prepareOnly(first.result, FIRST);
-      await act(async () => {
-        first.result.current.confirmPreparedClaim();
-      });
-      first.unmount();
-      const reopened = setup();
-      act(() => reopened.result.current.dismissPendingClaim());
-      expect(reopened.result.current.claimButtonState).toBe('idle');
-
-      await act(async () => {
-        signFirst(OLD_HASH);
-        await Promise.resolve();
-      });
-
-      expect(pendingStatuses()).toEqual([`waiting ${OLD_HASH}`]);
-      expect(reopened.result.current.claimButtonState).not.toBe('idle');
-    });
-
-    it('guards a dismissed claim signed while a newer one holds the guard, after the newer settles', async () => {
-      mockPrepareClaim.mockResolvedValue(prepared(FIRST));
-      const signFirst = signLater();
-      let settleNewer: (receipt: unknown) => void = () => undefined;
-      mockWaitForTransactionReceipt.mockImplementation(({ hash }: { hash: string }) =>
-        hash === OLD_HASH
-          ? new Promise(() => undefined)
-          : new Promise((resolve) => {
-              settleNewer = resolve;
-            }),
-      );
-      const first = setup();
-      await prepareOnly(first.result, FIRST);
-      await act(async () => {
-        first.result.current.confirmPreparedClaim();
-      });
-      first.unmount();
-      const reopened = setup();
-      act(() => reopened.result.current.dismissPendingClaim());
-      let newerClaim: Promise<void> = Promise.resolve();
-      await prepareOnly(reopened.result, FIRST);
-      await act(async () => {
-        newerClaim = reopened.result.current.confirmPreparedClaim();
-      });
-
-      await act(async () => {
-        signFirst(OLD_HASH);
-        await Promise.resolve();
-      });
-      expect(pendingStatuses()).toEqual([`waiting ${HASH}`, `waiting ${OLD_HASH}`]);
-
-      await act(async () => {
-        settleNewer({ status: 'success', transactionHash: HASH });
-        await newerClaim;
-      });
-      expect(pendingStatuses()).toEqual([`waiting ${OLD_HASH}`]);
-      expect(reopened.result.current.claimButtonState).not.toBe('idle');
-      await reopened.claim();
-      expect(reopened.props.onNotice).toHaveBeenCalledWith({
-        kind: 'already-in-flight',
-        message: stillPendingMessage(OLD_HASH),
-      });
-      expect(mockWriteContract).toHaveBeenCalledTimes(2);
+      expect(result.current.claimButtonState).toBe('idle');
+      expect(pendingStatuses()).toEqual([]);
     });
 
     it('refreshes a reopened modal when a claim an earlier modal sent confirms', async () => {
@@ -849,38 +742,6 @@ describe('useClaimStakingIncentivesBatch', () => {
       expect(seen[cleared - 1]).toEqual({
         own: claimedThroughOf(FIRST),
         entries: [`waiting ${HASH}`],
-      });
-    });
-
-    it('names the sent hash of a claim behind one still being prepared', async () => {
-      mockPrepareClaim.mockResolvedValue(prepared(FIRST));
-      const signFirst = signLater();
-      mockWaitForTransactionReceipt.mockReturnValue(new Promise(() => undefined));
-      const first = setup();
-      await prepareOnly(first.result, FIRST);
-      await act(async () => {
-        first.result.current.confirmPreparedClaim();
-      });
-      first.unmount();
-      const reopened = setup();
-      act(() => reopened.result.current.dismissPendingClaim());
-      mockPrepareClaim.mockReturnValueOnce(new Promise(() => undefined));
-      await prepareOnly(reopened.result, FIRST);
-      await act(async () => {
-        reopened.result.current.confirmPreparedClaim();
-      });
-
-      await act(async () => {
-        signFirst(OLD_HASH);
-        await Promise.resolve();
-      });
-      expect(pendingStatuses()).toEqual(['preparing', `waiting ${OLD_HASH}`]);
-
-      expect(reopened.result.current.pendingHash).toBe(OLD_HASH);
-      await reopened.claim();
-      expect(reopened.props.onNotice).toHaveBeenCalledWith({
-        kind: 'already-in-flight',
-        message: stillPendingMessage(OLD_HASH),
       });
     });
 
@@ -1146,22 +1007,6 @@ describe('useClaimStakingIncentivesBatch', () => {
         expect(props.refetchClaimableBatches).toHaveBeenCalledTimes(1);
       });
 
-      it('reports nothing for a lookup that resolves after the claim was dismissed', async () => {
-        const { props, result } = await timedOutClaim();
-        let resolveLookup: (receipt: unknown) => void = () => undefined;
-        mockGetTransactionReceipt.mockReturnValue(
-          new Promise((resolve) => {
-            resolveLookup = resolve;
-          }),
-        );
-        await poll();
-
-        act(() => result.current.dismissPendingClaim());
-        await act(async () => resolveLookup({ status: 'success', transactionHash: HASH }));
-
-        expect(props.onLateReceipt).not.toHaveBeenCalled();
-      });
-
       it('logs a failed lookup, but not a receipt that does not exist yet', async () => {
         await timedOutClaim();
         jest.mocked(console.error).mockClear();
@@ -1195,25 +1040,20 @@ describe('useClaimStakingIncentivesBatch', () => {
         expect(result.current.pendingHash).toBeUndefined();
       });
 
-      it('polls every unconfirmed claim, not only the first', async () => {
-        mockPrepareClaim.mockResolvedValue(prepared(FIRST));
-        const signFirst = signLater();
-        timeOut();
-        const first = setup();
-        await prepareOnly(first.result, FIRST);
-        await act(async () => {
-          first.result.current.confirmPreparedClaim();
-        });
-        first.unmount();
+      it('polls every unresolved hash restored after a reload', async () => {
+        for (const [run, hash] of [HASH, OLD_HASH].entries()) {
+          store.dispatch(
+            setPendingClaim({
+              account: ACCOUNT,
+              run,
+              pending: { status: 'unconfirmed', hash, claimedThrough: claimedThroughOf(FIRST) },
+            }),
+          );
+        }
         const reopened = setup();
-        act(() => reopened.result.current.dismissPendingClaim());
-        await reopened.claim();
-        await act(async () => {
-          signFirst(OLD_HASH);
-        });
-        expect(pendingStatuses()).toEqual([`unconfirmed ${HASH}`, `unconfirmed ${OLD_HASH}`]);
+        await poll();
 
-        // Only the dismissed claim, second in the list, has mined.
+        // Only the second transaction has mined.
         mockGetTransactionReceipt.mockImplementation(({ hash }: { hash: string }) =>
           hash === OLD_HASH
             ? Promise.resolve({ status: 'success', transactionHash: OLD_HASH })
@@ -1230,17 +1070,51 @@ describe('useClaimStakingIncentivesBatch', () => {
         expect(pendingStatuses()).toEqual([`unconfirmed ${HASH}`]);
       });
 
-      it('can be dismissed, for a hash the wallet replaced', async () => {
-        const { result } = await timedOutClaim();
-        expect(result.current.canDismissPendingClaim).toBe(true);
-
-        act(() => result.current.dismissPendingClaim());
-
-        expect(result.current.pendingHash).toBeUndefined();
-        expect(result.current.claimButtonState).toBe('idle');
-        mockGetTransactionReceipt.mockClear();
+      it('releases a rehydrated hash after its confirmed nonce is consumed', async () => {
+        store.dispatch(
+          setPendingClaim({
+            account: ACCOUNT,
+            run: 1,
+            pending: {
+              status: 'unconfirmed',
+              hash: HASH,
+              claimedThrough: claimedThroughOf(FIRST),
+              transaction: { from: ACCOUNT, nonce: 3 },
+            },
+          }),
+        );
+        mockGetTransactionCount.mockResolvedValue(3);
+        const { result, props } = setup();
         await poll();
-        expect(mockGetTransactionReceipt).not.toHaveBeenCalled();
+        expect(result.current.pendingHash).toBe(HASH);
+        expect(mockGetTransactionCount).toHaveBeenLastCalledWith({
+          address: ACCOUNT,
+          blockTag: 'safe',
+        });
+
+        mockGetTransactionCount.mockResolvedValue(4);
+        await poll();
+        expect(result.current.pendingHash).toBeUndefined();
+        expect(props.onNotice).toHaveBeenCalledWith({ kind: 'nonce-consumed', hash: HASH });
+        expect(ownClaims()).toEqual({});
+      });
+
+      it('holds a hash after a timeout and clears it only when its receipt arrives', async () => {
+        mockGetTransaction.mockResolvedValue({ from: ACCOUNT, nonce: 3 });
+        mockGetTransactionCount.mockResolvedValue(3);
+        const { result, claim } = await timedOutClaim();
+        expect(store.getState().govern.pendingClaims[ACCOUNT]).toMatchObject([
+          { status: 'unconfirmed', hash: HASH, transaction: { from: ACCOUNT, nonce: 3 } },
+        ]);
+        expect(result.current.canDismissPendingClaim).toBe(false);
+        act(() => result.current.dismissPendingClaim());
+        await claim();
+        expect(mockWriteContract).toHaveBeenCalledTimes(1);
+        expect(result.current.pendingHash).toBe(HASH);
+
+        mockGetTransactionReceipt.mockResolvedValue({ status: 'success', transactionHash: HASH });
+        await poll();
+        expect(result.current.pendingHash).toBeUndefined();
       });
     });
   });
@@ -1382,5 +1256,19 @@ describe('useClaimStakingIncentivesBatch', () => {
         nomineeKey(100, '0x0000000000000000000000000000000000000001'),
       ]);
     });
+  });
+  it('discards the prepared step if the target cursor moved after the exact simulation', async () => {
+    mockPrepareClaim.mockResolvedValue(prepared(FIRST));
+    const { result, props } = setup();
+    await prepareOnly(result, FIRST);
+    mockAreClaimCursorsCurrent.mockResolvedValueOnce(false);
+
+    await act(() => result.current.confirmPreparedClaim());
+
+    expect(mockWriteContract).not.toHaveBeenCalled();
+    expect(pendingStatuses()).toEqual([]);
+    expect(result.current.prepared).toBeNull();
+    expect(props.refetchClaimableBatches).toHaveBeenCalledTimes(1);
+    expect(props.onNotice).toHaveBeenCalledWith({ kind: 'claims-changed' });
   });
 });

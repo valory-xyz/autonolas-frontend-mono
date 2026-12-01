@@ -335,11 +335,14 @@ describe('<ClaimStakingIncentivesModal /> notices and pending claims', () => {
     );
   });
 
-  it('warns about a claim still being awaited, and lets an unconfirmed one be dismissed', () => {
+  it('warns about a pending hash and offers to clear only an unanswered wallet request', () => {
     const dismissPendingClaim = jest.fn();
-    renderModal({ pendingHash: HASH, canDismissPendingClaim: true, dismissPendingClaim });
+    renderModal({ pendingHash: HASH });
     expect(screen.getByText(`pending: ${HASH}`)).toBeInTheDocument();
-    act(() => screen.getByRole('button', { name: 'Dismiss' }).click());
+    expect(screen.queryByRole('button', { name: 'Clear unanswered request' })).toBeNull();
+
+    renderModal({ canDismissPendingClaim: true, dismissPendingClaim });
+    act(() => screen.getByRole('button', { name: 'Clear unanswered request' }).click());
     expect(dismissPendingClaim).toHaveBeenCalledTimes(1);
   });
 

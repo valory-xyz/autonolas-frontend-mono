@@ -6,7 +6,6 @@ import {
   type Hex,
   type ReplacementReason,
   type TransactionReceipt,
-  TransactionReceiptNotFoundError,
   WaitForTransactionReceiptTimeoutError,
 } from 'viem';
 import { useAccount } from 'wagmi';
@@ -15,6 +14,7 @@ import {
   type PendingClaim,
   type PendingClaimStatus,
   recordOwnClaims,
+  recordTransactionIdentity,
   setPendingClaim,
 } from 'store/govern';
 import { type RootState, useAppDispatch, useAppSelector } from 'store/index';
@@ -22,6 +22,7 @@ import { MAINNET_CHAIN_ID } from 'common-util/constants/chains';
 import { wagmiConfig } from 'common-util/config/wagmi';
 import {
   type ClaimError,
+  areClaimCursorsCurrent,
   getUnclaimedReason,
   isContractRevert,
   prepareClaim,
@@ -37,6 +38,10 @@ import {
   diffClaim,
   summarizePrepared,
 } from 'common-util/functions/claim-batches';
+import {
+  readTransactionIdentity,
+  readTransactionResolution,
+} from 'common-util/functions/pending-transaction';
 
 /** Long enough for a congested mainnet; past it the tx is reported as still pending, not resent. */
 export const RECEIPT_TIMEOUT_MS = 20 * 60 * 1000;
@@ -54,6 +59,8 @@ const nextClaimRun = () => {
 };
 
 const NO_PENDING_CLAIMS: PendingClaim[] = [];
+// An unanswered wallet request remains live even after its modal unmounts.
+const liveWalletRequests = new Set<number>();
 
 const isSent = (entry: PendingClaim): entry is Extract<PendingClaim, { hash: Hex }> =>
   'hash' in entry;
@@ -66,6 +73,7 @@ export type ClaimButtonState = 'idle' | 'preparing' | 'pending';
 /** A claim that failed, or that this hook could not finish on its own. */
 export type ClaimNotice =
   | ClaimError
+  | { kind: 'nonce-consumed'; hash: Hex }
   | { kind: 'still-pending'; hash: Hex; timedOut: boolean }
   | { kind: 'already-in-flight'; message: string }
   | { kind: 'refresh-failed'; message: string };
@@ -122,7 +130,9 @@ export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatc
     NO_PENDING_CLAIMS;
   const pendingHash = pendingClaims.find(isSent)?.hash;
   const unconfirmed = pendingClaims.filter(isSent).filter(({ status }) => status === 'unconfirmed');
-  const unconfirmedKey = unconfirmed.map(({ run, hash }) => `${run}:${hash}`).join(',');
+  const unconfirmedKey = unconfirmed
+    .map(({ run, hash, transaction }) => `${run}:${hash}:${transaction?.nonce ?? ''}`)
+    .join(',');
 
   const setPending = (forAccount: Address, run: number, next: PendingClaimStatus | null) =>
     dispatch(setPendingClaim({ account: forAccount, run, pending: next }));
@@ -135,6 +145,7 @@ export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatc
   };
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       prepareToken.current += 1;
@@ -173,12 +184,16 @@ export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatc
     let isActive = true;
     const settled = new Set<number>();
     const reportedLookupFailure = new Set<number>();
-    const checkReceipt = async ({ run, hash, claimedThrough }: (typeof unconfirmed)[number]) => {
-      let receipt: TransactionReceipt;
+    const checkReceipt = async ({
+      run,
+      hash,
+      claimedThrough,
+      transaction,
+    }: (typeof unconfirmed)[number]) => {
+      let resolution;
       try {
-        receipt = await publicClient.getTransactionReceipt({ hash });
+        resolution = await readTransactionResolution(publicClient, hash, transaction);
       } catch (error) {
-        if (error instanceof TransactionReceiptNotFoundError) return;
         console.error(`Could not check claim transaction ${hash}`, error);
         // Once per hash while this poll runs: it keeps trying, but the user should know.
         if (isActive && !reportedLookupFailure.has(run)) {
@@ -188,7 +203,22 @@ export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatc
         return;
       }
       if (!isActive || settled.has(run)) return;
+      if (resolution.kind === 'pending') {
+        if (!transaction && resolution.transaction) {
+          dispatch(
+            recordTransactionIdentity({ account, hash, transaction: resolution.transaction }),
+          );
+        }
+        return;
+      }
       settled.add(run);
+      if (resolution.kind === 'nonce-consumed') {
+        setPending(account, run, null);
+        latestProps.current.onNotice({ kind: 'nonce-consumed', hash });
+        await refreshReportingFailure();
+        return;
+      }
+      const { receipt } = resolution;
       const claimed = getUnclaimedReason(receipt) === null;
       if (claimed) {
         settleClaimed(account, run, claimedThrough);
@@ -241,7 +271,7 @@ export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatc
         ? stillPendingMessage(sentHash)
         : preparing
           ? 'A claim is already being prepared. Finish it in your wallet first.'
-          : 'An earlier claim was sent to your wallet with no transaction recorded. It is settled once the cursors show it mined; dismiss it if your wallet shows nothing.',
+          : 'An earlier claim was sent to your wallet with no transaction hash recorded. Check your wallet before clearing the request.',
     });
     return true;
   };
@@ -348,13 +378,40 @@ export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatc
       const publicClient = getPublicClient(wagmiConfig, { chainId: MAINNET_CHAIN_ID });
       if (!publicClient) throw new Error('No Ethereum mainnet client is configured');
 
+      const cursorsCurrent = await areClaimCursorsCurrent(fresh.quotes);
+      if (token !== prepareToken.current) {
+        writeOwnEntry(null);
+        return;
+      }
+      if (!cursorsCurrent) {
+        writeOwnEntry(null);
+        setPrepared(null);
+        onNotice({ kind: 'claims-changed' });
+        await refreshReportingFailure();
+        return;
+      }
+
       // The end of each prepared window: where this claim, once mined, leaves each cursor.
       const claimedThrough = claimedThroughOfPrepared(freshSummary);
       setPrepared(null);
       if (mountedRef.current) setPhase('sending');
+      liveWalletRequests.add(run);
       writeOwnEntry({ status: 'sending', claimedThrough });
-      hash = await writeContract(wagmiConfig, fresh.request);
+      try {
+        hash = await writeContract(wagmiConfig, fresh.request);
+      } finally {
+        liveWalletRequests.delete(run);
+      }
       writeOwnEntry({ status: 'waiting', hash, claimedThrough });
+      const sentHash = hash;
+      void readTransactionIdentity(publicClient, sentHash)
+        .then((transaction) => {
+          if (transaction)
+            dispatch(recordTransactionIdentity({ account, hash: sentHash, transaction }));
+        })
+        .catch((error: unknown) =>
+          console.error(`Could not read claim transaction ${sentHash}`, error),
+        );
 
       let replacedReason: ReplacementReason | undefined;
       let receipt: TransactionReceipt;
@@ -408,15 +465,14 @@ export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatc
     }
   };
 
-  // Never a `preparing` claim: its run is still going and will reach the wallet.
+  // Dismiss only an unanswered wallet request left by a page reload. A known hash may
+  // still mine even if someone else has already processed its quoted epochs.
   const dismissable = pendingClaims.filter(
-    (entry) =>
-      entry.status === 'unconfirmed' ||
-      (entry.status === 'sending' && !ownRuns.current.has(entry.run)),
+    (entry) => entry.status === 'sending' && !liveWalletRequests.has(entry.run),
   );
   const canDismissPendingClaim = dismissable.length > 0;
 
-  /** For a hash the wallet replaced or dropped, or a wallet request that was never answered. */
+  /** Clear a hashless request after the user checks it in their wallet. */
   const dismissPendingClaim = () => {
     if (!account) return;
     dismissable.forEach(({ run }) => setPending(account, run, null));

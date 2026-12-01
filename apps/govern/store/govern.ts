@@ -7,11 +7,14 @@ import { Proposal } from 'common-util/graphql/types';
 import type { Cursors } from 'common-util/functions/claim-batches';
 import type { NomineeKey } from 'common-util/functions/nominee-key';
 
+export type TransactionIdentity = { from: Address; nonce: number };
+type TrackedTransaction = { hash: Hex; transaction?: TransactionIdentity };
+
 export type PendingClaimStatus =
   | { status: 'preparing' }
   | { status: 'sending'; claimedThrough: Cursors }
-  | { status: 'waiting'; hash: Hex; claimedThrough: Cursors }
-  | { status: 'unconfirmed'; hash: Hex; claimedThrough: Cursors };
+  | ({ status: 'waiting'; claimedThrough: Cursors } & TrackedTransaction)
+  | ({ status: 'unconfirmed'; claimedThrough: Cursors } & TrackedTransaction);
 
 /**
  * A claim in flight, so a reopened modal cannot send another while one may still mine. `run`
@@ -29,8 +32,8 @@ export type RetainExpectation = { fromEpoch: number; toEpoch: number; expectedRe
 export type PendingRetain =
   | { status: 'preparing' }
   | { status: 'sending'; expected: RetainExpectation }
-  | { status: 'waiting'; hash: Hex; expected: RetainExpectation }
-  | { status: 'unconfirmed'; hash: Hex; expected: RetainExpectation };
+  | ({ status: 'waiting'; expected: RetainExpectation } & TrackedTransaction)
+  | ({ status: 'unconfirmed'; expected: RetainExpectation } & TrackedTransaction);
 
 export interface GovernState {
   isStakingContractsLoading: boolean;
@@ -107,8 +110,14 @@ export const governSlice = createSlice({
       const entries = state.pendingClaims[account] ?? [];
       const index = entries.findIndex((entry) => entry.run === run);
       if (pending && index === -1) entries.push({ ...pending, run });
-      else if (pending) entries[index] = { ...pending, run };
-      else if (index !== -1) entries.splice(index, 1);
+      else if (pending) {
+        const previous = entries[index];
+        const tracked =
+          'hash' in pending && 'hash' in previous && pending.hash === previous.hash
+            ? previous.transaction
+            : undefined;
+        entries[index] = { ...(tracked ? { transaction: tracked } : {}), ...pending, run };
+      } else if (index !== -1) entries.splice(index, 1);
       if (entries.length > 0) state.pendingClaims[account] = entries;
       else delete state.pendingClaims[account];
     },
@@ -117,8 +126,33 @@ export const governSlice = createSlice({
       action: PayloadAction<{ account: Address; pending: PendingRetain | null }>,
     ) => {
       const { account, pending } = action.payload;
-      if (pending) state.pendingRetains[account] = pending;
-      else delete state.pendingRetains[account];
+      const previous = state.pendingRetains[account];
+      if (!pending) {
+        delete state.pendingRetains[account];
+      } else if (
+        'hash' in pending &&
+        previous &&
+        'hash' in previous &&
+        pending.hash === previous.hash &&
+        previous.transaction
+      ) {
+        state.pendingRetains[account] = { transaction: previous.transaction, ...pending };
+      } else {
+        state.pendingRetains[account] = pending;
+      }
+    },
+    recordTransactionIdentity: (
+      state,
+      action: PayloadAction<{ account: Address; hash: Hex; transaction: TransactionIdentity }>,
+    ) => {
+      const { account, hash, transaction } = action.payload;
+      const claim = state.pendingClaims[account]?.find(
+        (entry): entry is Extract<PendingClaim, TrackedTransaction> =>
+          'hash' in entry && entry.hash === hash,
+      );
+      if (claim) claim.transaction = transaction;
+      const retain = state.pendingRetains[account];
+      if (retain && 'hash' in retain && retain.hash === hash) retain.transaction = transaction;
     },
     /** Merges a confirmed claim's cursors; recording one twice changes nothing. */
     recordOwnClaims: (state, action: PayloadAction<Cursors>) => {
@@ -138,38 +172,6 @@ export const governSlice = createSlice({
         }
       });
     },
-    /**
-     * Settles sent claims whose cursors fresh reads show reached: the transaction mined, even if
-     * its receipt was never seen (e.g. after a reload or a replaced hash). Their cursors are
-     * recorded as own claims first, so the refresh does not read them as someone else's.
-     */
-    reconcilePendingClaims: (
-      state,
-      action: PayloadAction<{ account: Address; cursors: Cursors }>,
-    ) => {
-      const { account, cursors } = action.payload;
-      const entries = state.pendingClaims[account];
-      if (!entries) return;
-      const remaining = entries.filter((entry) => {
-        if (!('claimedThrough' in entry)) return true;
-        const keys = Object.keys(entry.claimedThrough) as NomineeKey[];
-        const reached =
-          keys.length > 0 &&
-          keys.every((key) => (cursors[key] ?? -1) >= (entry.claimedThrough[key] ?? Infinity));
-        if (reached) {
-          keys.forEach((key) => {
-            const through = entry.claimedThrough[key];
-            const current = state.ownClaimedThrough[key];
-            if (through !== undefined && (current === undefined || through > current)) {
-              state.ownClaimedThrough[key] = through;
-            }
-          });
-        }
-        return !reached;
-      });
-      if (remaining.length > 0) state.pendingClaims[account] = remaining;
-      else delete state.pendingClaims[account];
-    },
   },
 });
 
@@ -182,8 +184,8 @@ export const {
   setProposalVotes,
   setPendingClaim,
   setPendingRetain,
-  reconcilePendingClaims,
   recordOwnClaims,
+  recordTransactionIdentity,
   pruneOwnClaims,
 } = governSlice.actions;
 export const governReducer = governSlice.reducer;

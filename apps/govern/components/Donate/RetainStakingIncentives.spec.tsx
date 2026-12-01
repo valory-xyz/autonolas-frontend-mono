@@ -46,6 +46,7 @@ jest.mock('hooks/useRetain', () => ({
       },
       state: null,
       retain: mockRetain,
+      cancelPreparation: jest.fn(),
       pendingHash: undefined,
       canDismissPendingRetain: false,
       dismissPendingRetain: jest.fn(),
@@ -114,17 +115,16 @@ describe('<RetainModal />', () => {
     );
   });
 
-  it('keeps the button loading while a retain is pending, and offers dismissal', () => {
+  it('offers to clear an unanswered wallet request that has no recorded hash', () => {
     const dismissPendingRetain = jest.fn();
     mockHook.current = {
       buttonState: 'pending',
-      pendingHash: '0xabc',
       canDismissPendingRetain: true,
       dismissPendingRetain,
     };
     render(<RetainModal onClose={jest.fn()} />);
     expect(screen.getByRole('button', { name: RETAIN_BUTTON })).toHaveClass('ant-btn-loading');
-    act(() => screen.getByRole('button', { name: 'Dismiss' }).click());
+    act(() => screen.getByRole('button', { name: 'Clear unanswered request' }).click());
     expect(dismissPendingRetain).toHaveBeenCalledTimes(1);
   });
 });
@@ -161,14 +161,6 @@ describe('notifyRetainNotice', () => {
     expect(notifyWarning).toHaveBeenCalledWith(
       'The retainer changed while preparing',
       'Nothing was sent. The revised preview is shown; review it and retain again.',
-    );
-  });
-
-  it('says an earlier retain was settled from the cursor (review B7)', () => {
-    notifyRetainNotice({ kind: 'reconciled-by-cursor', toEpoch: 52 });
-    expect(notifyWarning).toHaveBeenCalledWith(
-      'An earlier retain was settled',
-      'Its receipt was not found, but epochs up to 51 are now processed. Retain is available again.',
     );
   });
 });

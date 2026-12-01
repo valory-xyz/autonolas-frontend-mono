@@ -2,15 +2,10 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useStore } from 'react-redux';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { getPublicClient, writeContract } from '@wagmi/core';
-import {
-  type Hex,
-  type ReplacementReason,
-  type TransactionReceipt,
-  TransactionReceiptNotFoundError,
-} from 'viem';
+import { type Hex, type ReplacementReason, type TransactionReceipt } from 'viem';
 import { useAccount } from 'wagmi';
 
-import { type RetainExpectation, setPendingRetain } from 'store/govern';
+import { type RetainExpectation, recordTransactionIdentity, setPendingRetain } from 'store/govern';
 import { type RootState, useAppDispatch, useAppSelector } from 'store/index';
 import { getErrorMessage } from 'libs/util-functions/src';
 import { MAINNET_CHAIN_ID } from 'common-util/constants/chains';
@@ -25,6 +20,10 @@ import {
   readRetainState,
 } from 'common-util/functions/retain';
 import { getUnclaimedReason, toClaimError } from 'common-util/functions/staking-incentives-claim';
+import {
+  readTransactionIdentity,
+  readTransactionResolution,
+} from 'common-util/functions/pending-transaction';
 
 export const RETAIN_QUERY_KEY = ['govern', 'retain-state'] as const;
 /** Long enough for a congested mainnet; past it the tx is reported as still pending, not resent. */
@@ -51,10 +50,10 @@ export type RetainNotice =
   | { kind: 'preview-changed'; before: RetainTransaction | null; after: RetainTransaction | null }
   | { kind: 'already-in-flight'; hash?: Hex }
   | { kind: 'wallet-rejected' }
+  | { kind: 'nonce-consumed'; hash: Hex }
   | { kind: 'still-pending'; hash: Hex }
   | { kind: 'reverted'; hash: Hex }
   | ({ kind: 'confirmed' } & RetainReconciliation)
-  | { kind: 'reconciled-by-cursor'; toEpoch: number }
   | { kind: 'refresh-failed'; message: string }
   | { kind: 'other'; message: string };
 
@@ -64,6 +63,8 @@ const sameTransaction = (x: RetainTransaction | null, y: RetainTransaction | nul
   x.fromEpoch === y.fromEpoch &&
   x.toEpoch === y.toEpoch &&
   x.expectedReturn === y.expectedReturn;
+
+const liveWalletRequests = new Set<string>();
 
 const toExpectation = (tx: RetainTransaction): RetainExpectation => ({
   fromEpoch: tx.fromEpoch,
@@ -88,15 +89,22 @@ export const useRetain = ({
   const store = useStore<RootState>();
   const [phase, setPhase] = useState<'idle' | 'preparing' | 'sending'>('idle');
   const mountedRef = useRef(true);
+  const preparationCancelled = useRef(false);
+  const activeAccount = useRef(account);
+  activeAccount.current = account;
+
+  const cancelPreparation = () => {
+    preparationCancelled.current = true;
+  };
   const latestNotice = useRef(onNotice);
   latestNotice.current = onNotice;
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
       mountedRef.current = false;
-    },
-    [],
-  );
+    };
+  }, []);
 
   const queryKey = [...RETAIN_QUERY_KEY, account ?? null] as const;
   const { data, error, isLoading, refetch } = useQuery({
@@ -118,8 +126,6 @@ export const useRetain = ({
     account ? state.govern.pendingRetains[account] : undefined,
   );
   const pendingHash = pending && 'hash' in pending ? pending.hash : undefined;
-  // A 'sending' entry this mount did not create was left by a reload: it can be dismissed.
-  const ownSend = useRef(false);
   /** The preview the user saw, and the one a recheck found instead, until they retain again. */
   const [revision, setRevision] = useState<{
     before: RetainTransaction | null;
@@ -170,18 +176,30 @@ export const useRetain = ({
     const { hash } = pending;
     let isActive = true;
     const check = async () => {
-      let receipt: TransactionReceipt;
+      let resolution;
       try {
-        receipt = await publicClient.getTransactionReceipt({ hash });
+        resolution = await readTransactionResolution(publicClient, hash, pending.transaction);
       } catch (lookupError) {
-        if (!(lookupError instanceof TransactionReceiptNotFoundError)) {
-          console.error(`Could not check retain transaction ${hash}`, lookupError);
-        }
+        console.error(`Could not check retain transaction ${hash}`, lookupError);
         return;
       }
       if (!isActive) return;
+      if (resolution.kind === 'pending') {
+        if (!pending.transaction && resolution.transaction) {
+          dispatch(
+            recordTransactionIdentity({ account, hash, transaction: resolution.transaction }),
+          );
+        }
+        return;
+      }
       isActive = false;
       dispatch(setPendingRetain({ account, pending: null }));
+      if (resolution.kind === 'nonce-consumed') {
+        latestNotice.current({ kind: 'nonce-consumed', hash });
+        await refreshReportingFailure();
+        return;
+      }
+      const { receipt } = resolution;
       if (getUnclaimedReason(receipt) === null) {
         await reconcile(hash, receipt, pending.expected);
       } else {
@@ -197,17 +215,6 @@ export const useRetain = ({
     };
   }, [account, pending, dispatch, refreshReportingFailure, reconcile]);
 
-  // An entry with no usable receipt (left by a reload while 'sending', or a dropped hash) is
-  // settled once the cursor shows its window processed: retrying before that could duplicate it.
-  useEffect(() => {
-    if (!account || !data || !pending || !('expected' in pending)) return;
-    if (pending.status === 'sending' && ownSend.current) return;
-    if (data.cursor >= pending.expected.toEpoch) {
-      dispatch(setPendingRetain({ account, pending: null }));
-      latestNotice.current({ kind: 'reconciled-by-cursor', toEpoch: pending.expected.toEpoch });
-    }
-  }, [account, data, pending, dispatch]);
-
   const retain = async () => {
     if (!account) {
       onNotice({ kind: 'other', message: 'Connect a wallet to retain' });
@@ -221,6 +228,9 @@ export const useRetain = ({
     }
     const write = (next: Parameters<typeof setPendingRetain>[0]['pending']) =>
       dispatch(setPendingRetain({ account, pending: next }));
+    preparationCancelled.current = false;
+    const cancelled = () =>
+      preparationCancelled.current || !mountedRef.current || activeAccount.current !== account;
     write({ status: 'preparing' });
     const shown = preview?.transactions[0] ?? null;
     setRevision(null);
@@ -228,20 +238,26 @@ export const useRetain = ({
     try {
       if (mountedRef.current) setPhase('preparing');
       const request = await prepareRetain(account);
+      if (cancelled()) {
+        write(null);
+        return;
+      }
 
       // Re-read the cursor and the expected return after the simulation, right before dispatch:
       // another retain, or an epoch change, may have moved them since the preview was shown.
       let fresh;
       let freshError: unknown = null;
       try {
-        fresh = await queryClient.fetchQuery({
-          queryKey,
-          queryFn: () => readRetainState(account),
-          staleTime: 0,
-        });
+        // An in-flight modal poll could otherwise supply an older cursor for this check.
+        fresh = await readRetainState(account);
       } catch (readError) {
         freshError = readError;
       }
+      if (cancelled()) {
+        write(null);
+        return;
+      }
+      if (fresh) queryClient.setQueryData(queryKey, fresh);
       const freshAvailability = getRetainAvailability(fresh, freshError);
       if (freshAvailability.status !== 'available' || !fresh) {
         write(null);
@@ -265,10 +281,23 @@ export const useRetain = ({
       if (!publicClient) throw new Error('No Ethereum mainnet client is configured');
 
       if (mountedRef.current) setPhase('sending');
-      ownSend.current = true;
+      liveWalletRequests.add(account);
       write({ status: 'sending', expected });
-      hash = await writeContract(wagmiConfig, request);
+      try {
+        hash = await writeContract(wagmiConfig, request);
+      } finally {
+        liveWalletRequests.delete(account);
+      }
       write({ status: 'waiting', hash, expected });
+      const sentHash = hash;
+      void readTransactionIdentity(publicClient, sentHash)
+        .then((transaction) => {
+          if (transaction)
+            dispatch(recordTransactionIdentity({ account, hash: sentHash, transaction }));
+        })
+        .catch((error: unknown) =>
+          console.error(`Could not read retain transaction ${sentHash}`, error),
+        );
 
       let replacedReason: ReplacementReason | undefined;
       let receipt: TransactionReceipt;
@@ -299,7 +328,10 @@ export const useRetain = ({
         await reconcile(hash, receipt, expected);
       }
     } catch (retainError) {
-      if (!hash) write(null);
+      if (!hash) {
+        write(null);
+        if (cancelled()) return;
+      }
       console.error(`Failed to retain${hash ? ` (tx ${hash})` : ''}`, retainError);
       const claimError = toClaimError(retainError);
       onNotice(
@@ -308,16 +340,14 @@ export const useRetain = ({
           : { kind: 'other', message: claimError.kind === 'other' ? claimError.message : '' },
       );
     } finally {
-      ownSend.current = false;
       if (mountedRef.current) setPhase('idle');
     }
   };
 
-  // An unconfirmed hash, or a 'sending' entry left by a reload, after the user checked the wallet.
+  // Only a hashless wallet request orphaned by a reload can be cleared manually.
   const canDismissPendingRetain =
-    pending?.status === 'unconfirmed' || (pending?.status === 'sending' && !ownSend.current);
+    !!account && pending?.status === 'sending' && !liveWalletRequests.has(account);
 
-  /** For a hash the wallet replaced or dropped, or a request a reload left unanswered. */
   const dismissPendingRetain = () => {
     if (account && canDismissPendingRetain) {
       dispatch(setPendingRetain({ account, pending: null }));
@@ -329,6 +359,7 @@ export const useRetain = ({
     preview,
     state: data ?? null,
     retain,
+    cancelPreparation,
     pendingHash,
     canDismissPendingRetain,
     revision,

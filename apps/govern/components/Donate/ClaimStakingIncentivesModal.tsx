@@ -60,6 +60,12 @@ const notifyClaimNotice = (notice: ClaimNotice, batchNumber: number) => {
     case 'reverted-after-simulation':
       notifyError(`Claim transaction ${batchNumber} failed on-chain`, FAILED_ON_CHAIN_HINT);
       return;
+    case 'nonce-consumed':
+      notifyWarning(
+        'The earlier claim can no longer be included',
+        `No receipt was found for ${notice.hash}. The sender’s nonce has already been used.`,
+      );
+      return;
     case 'still-pending':
       notifyWarning(
         'Claim not confirmed yet',
@@ -161,12 +167,10 @@ export const ClaimStakingIncentivesModal = ({ onClose }: ClaimStakingIncentivesM
           {canDismissPendingClaim && (
             <Space size={8}>
               <Text type="secondary">
-                {pendingHash
-                  ? 'Sped up or cancelled it in your wallet? Dismiss this once your wallet shows it settled.'
-                  : 'An earlier claim is still waiting for your wallet. Dismiss it if your wallet shows no open request.'}
+                Check your wallet for the earlier request before clearing it.
               </Text>
               <Button size="small" onClick={dismissPendingClaim}>
-                Dismiss
+                Clear unanswered request
               </Button>
             </Space>
           )}

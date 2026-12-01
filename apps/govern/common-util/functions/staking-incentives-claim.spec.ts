@@ -20,6 +20,7 @@ import { DISPENSER_ADDRESS, VOTE_WEIGHTING_ADDRESS } from 'common-util/constants
 import {
   type ClaimBatch,
   QuoteCallRevertedError,
+  areClaimCursorsCurrent,
   getUnclaimedReason,
   isContractRevert,
   prepareClaim,
@@ -30,7 +31,9 @@ import {
 const mockReadContracts = jest.fn();
 const mockSimulateContract = jest.fn();
 const mockEstimateFeesPerGas = jest.fn();
+const mockGetBlock = jest.fn();
 jest.mock('@wagmi/core', () => ({
+  getBlock: (...args: unknown[]) => mockGetBlock(...args),
   readContracts: (...args: unknown[]) => mockReadContracts(...args),
   simulateContract: (...args: unknown[]) => mockSimulateContract(...args),
   estimateFeesPerGas: (...args: unknown[]) => mockEstimateFeesPerGas(...args),
@@ -124,6 +127,7 @@ beforeEach(() => {
     messageCost: MESSAGE_COST,
     tokenCost: TOKEN_COST,
   });
+  mockGetBlock.mockResolvedValue({ number: 100n });
   mockEstimateFeesPerGas.mockResolvedValue({ maxFeePerGas: BigInt(10) });
   mockEstimateGas.mockResolvedValue(BigInt(100));
 });
@@ -135,6 +139,7 @@ type SimulatedParams = {
   account?: Address;
   address?: Address;
   chainId?: number;
+  blockNumber?: bigint;
   value?: bigint;
 };
 
@@ -692,7 +697,38 @@ describe('prepareClaim', () => {
 
     const simulated = simulatedParams('claimStakingIncentivesBatch');
     expect(mockEstimateGas).toHaveBeenCalledWith({}, simulated);
-    expect(request).toEqual({ functionName: 'claimStakingIncentivesBatch', gas: BigInt(123) });
+    expect(request).toMatchObject({ functionName: 'claimStakingIncentivesBatch', gas: 123n });
+    expect(request).not.toHaveProperty('blockNumber');
+  });
+
+  it('uses the same block for the quote, exact simulation, and gas estimate', async () => {
+    mockChainState([{}], [[OLAS]]);
+    await prepareClaim([[GNOSIS], [[target(1)]]], ACCOUNT, 1n);
+
+    expect(mockGetBlock).toHaveBeenCalledWith({}, { chainId: 1, blockTag: 'latest' });
+    expect(mockReadContracts).toHaveBeenCalledTimes(3);
+    for (const [, params] of mockReadContracts.mock.calls) {
+      expect(params.blockNumber).toBe(100n);
+    }
+    expect(simulatedParams('aggregate3').blockNumber).toBe(100n);
+    expect(simulatedParams('claimStakingIncentivesBatch').blockNumber).toBe(100n);
+    expect(mockEstimateGas).toHaveBeenCalledWith(
+      {},
+      expect.objectContaining({ blockNumber: 100n }),
+    );
+  });
+
+  it('compares the quote against the latest cursors, holding the wallet after a move', async () => {
+    mockChainState([{}], [[OLAS]]);
+    const { quotes } = await prepareClaim([[GNOSIS], [[target(1)]]], ACCOUNT, 1n);
+    mockReadContracts.mockResolvedValueOnce([4n]).mockResolvedValueOnce([5n]);
+
+    await expect(areClaimCursorsCurrent(quotes)).resolves.toBe(true);
+    await expect(areClaimCursorsCurrent(quotes)).resolves.toBe(false);
+    expect(mockReadContracts).toHaveBeenLastCalledWith(
+      {},
+      expect.objectContaining({ blockTag: 'latest', allowFailure: false }),
+    );
   });
 
   it('rejects when the gas estimate reverts, so the claim gets the rebuild handling', async () => {

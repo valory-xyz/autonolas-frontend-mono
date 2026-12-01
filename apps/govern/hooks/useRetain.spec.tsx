@@ -6,6 +6,7 @@ import { act, renderHook, waitFor } from '@testing-library/react';
 import {
   type Address,
   type Hex,
+  TransactionNotFoundError,
   TransactionReceiptNotFoundError,
   WaitForTransactionReceiptTimeoutError,
 } from 'viem';
@@ -30,11 +31,15 @@ jest.mock('common-util/constants/addresses', () => ({
 const mockWriteContract = jest.fn();
 const mockWaitForReceipt = jest.fn();
 const mockGetReceipt = jest.fn();
+const mockGetTransaction = jest.fn();
+const mockGetTransactionCount = jest.fn();
 jest.mock('@wagmi/core', () => ({
   writeContract: (...args: unknown[]) => mockWriteContract(...args),
   getPublicClient: () => ({
     waitForTransactionReceipt: (...args: unknown[]) => mockWaitForReceipt(...args),
     getTransactionReceipt: (...args: unknown[]) => mockGetReceipt(...args),
+    getTransaction: (...args: unknown[]) => mockGetTransaction(...args),
+    getTransactionCount: (...args: unknown[]) => mockGetTransactionCount(...args),
   }),
   readContracts: jest.fn(),
   readContract: jest.fn(),
@@ -97,6 +102,8 @@ beforeEach(() => {
   mockWaitForReceipt.mockResolvedValue({ status: 'success', logs: [] });
   mockGetRetainedAmount.mockReturnValue(BigInt(25) * E);
   mockGetReceipt.mockRejectedValue(new TransactionReceiptNotFoundError({ hash: HASH }));
+  mockGetTransaction.mockRejectedValue(new TransactionNotFoundError({ hash: HASH }));
+  mockGetTransactionCount.mockResolvedValue(0);
 });
 afterEach(() => jest.restoreAllMocks());
 
@@ -308,7 +315,7 @@ describe('useRetain flow', () => {
     await act(() => result.current.retain());
 
     expect(onNotice).toHaveBeenCalledWith({ kind: 'still-pending', hash: HASH });
-    expect(result.current.canDismissPendingRetain).toBe(true);
+    expect(result.current.canDismissPendingRetain).toBe(false);
     await waitFor(() => expect(mockGetReceipt).toHaveBeenCalledTimes(1));
     expect(pending()).toMatchObject({ status: 'unconfirmed', hash: HASH });
 
@@ -353,13 +360,57 @@ describe('useRetain flow', () => {
     expect(pending()).toBeUndefined();
   });
 
-  it('lets an unconfirmed retain be dismissed', async () => {
-    mockWaitForReceipt.mockRejectedValue(new Error('dropped'));
+  it('keeps a pending hash when the user tries to dismiss it after a timeout', async () => {
+    mockWaitForReceipt.mockRejectedValue(new Error('timed out'));
     const { result } = await setup();
     await act(() => result.current.retain());
-    expect(pending()).toMatchObject({ status: 'unconfirmed', hash: HASH });
 
+    expect(result.current.canDismissPendingRetain).toBe(false);
     act(() => result.current.dismissPendingRetain());
+    expect(pending()).toMatchObject({ status: 'unconfirmed', hash: HASH });
+  });
+
+  it('closes before the wallet when preparation finishes after the modal unmounts', async () => {
+    let finish!: (request: unknown) => void;
+    mockPrepareRetain.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const { result, unmount } = await setup();
+    let running = Promise.resolve();
+    act(() => {
+      running = result.current.retain();
+    });
+    unmount();
+    finish({ functionName: 'retain' });
+    await running;
+
+    expect(mockWriteContract).not.toHaveBeenCalled();
+    expect(pending()).toBeUndefined();
+  });
+
+  it('does not open the wallet when the user closes during the final re-read', async () => {
+    let finish!: (state: RetainState) => void;
+    const { result } = await setup();
+    mockReadRetainState.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    let running = Promise.resolve();
+    await act(async () => {
+      running = result.current.retain();
+    });
+    act(() => result.current.cancelPreparation());
+    await act(async () => {
+      finish(state());
+      await running;
+    });
+
+    expect(mockWriteContract).not.toHaveBeenCalled();
     expect(pending()).toBeUndefined();
   });
 });
@@ -381,19 +432,38 @@ describe('useRetain across reloads (review B7)', () => {
     expect(mockWriteContract).not.toHaveBeenCalled();
   });
 
-  it('settles a persisted send with no hash once the cursor passed its window', async () => {
+  it('keeps a pending hash when another caller already processed its quoted window', async () => {
     store.dispatch(
-      setPendingRetain({ account: ACCOUNT, pending: { status: 'sending', expected: EXPECTED } }),
+      setPendingRetain({
+        account: ACCOUNT,
+        pending: { status: 'unconfirmed', hash: HASH, expected: EXPECTED },
+      }),
     );
     mockReadRetainState.mockResolvedValue(state({ cursor: 52, epochs: [epoch(52)] }));
-    const { result, onNotice } = await setup();
+    const { result } = await setup();
 
-    await waitFor(() =>
-      expect(onNotice).toHaveBeenCalledWith({ kind: 'reconciled-by-cursor', toEpoch: 52 }),
-    );
-    expect(pending()).toBeUndefined();
+    expect(pending()).toMatchObject({ status: 'unconfirmed', hash: HASH });
     await act(() => result.current.retain());
-    expect(mockWriteContract).toHaveBeenCalledTimes(1);
+    expect(mockWriteContract).not.toHaveBeenCalled();
+  });
+
+  it('releases a restored hash after its sender nonce is safely consumed', async () => {
+    mockGetTransactionCount.mockResolvedValue(4);
+    store.dispatch(
+      setPendingRetain({
+        account: ACCOUNT,
+        pending: {
+          status: 'unconfirmed',
+          hash: HASH,
+          expected: EXPECTED,
+          transaction: { from: ACCOUNT, nonce: 3 },
+        },
+      }),
+    );
+    const { result, onNotice } = await setup();
+    await waitFor(() => expect(result.current.pendingHash).toBeUndefined());
+    expect(onNotice).toHaveBeenCalledWith({ kind: 'nonce-consumed', hash: HASH });
+    expect(mockGetTransactionCount).toHaveBeenCalledWith({ address: ACCOUNT, blockTag: 'safe' });
   });
 
   it('keeps a persisted send blocking, but dismissable, while its window is not processed', async () => {

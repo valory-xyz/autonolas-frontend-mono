@@ -53,22 +53,21 @@ Staking incentives are claimed via the `Dispenser.claimStakingIncentivesBatch` c
    - `hooks/useClaimableNomineeBatches.ts` — react-query wrapper.
      - Applies recorded own claims (`ownClaimedThrough`) to a lagging read.
      - `refetchClaimableBatches()` re-reads everything and reports a `CursorChange`.
-     - After every load it dispatches `reconcilePendingClaims`, which settles sent claims whose windows the fresh cursors show processed.
      - A failed read throws or shows an error; it never reads as "nothing to claim".
 2. `common-util/functions/staking-incentives-claim.ts` — `quoteChainClaims` / `prepareClaim(batch, account, numClaimedEpochs)`.
    - Per target, the quote reads the cursor and returns the epoch range, incentive and return. A zero-weight refund shared within the batch is counted once (`dedupeZeroWeightReturns`, as the contract marks it refunded between targets).
    - Per chain it returns the withheld credit used.
-   - `prepareClaim` also simulates the exact claim and returns `fees`: ETH value, gas, and the gas-fee bound from `estimateFeesPerGas`.
+   - `prepareClaim` quotes, simulates the exact claim, and estimates gas at one mainnet block. It returns `fees`: ETH value, gas, and the gas-fee bound from `estimateFeesPerGas`.
    - The quote is checkpoint-aware. Value: only an Orbit chain that sends a message attaches value (rule on `quoteChainClaims`).
    - A reverting quote sub-call is `QuoteCallRevertedError`.
 3. `hooks/useClaimStakingIncentivesBatch.ts` — two clicks, and nothing reaches the wallet unseen.
    - `prepareClaimForStep(step)` simulates and exposes `prepared`: a `PreparedSummary` (`summarizePrepared`) plus its `differences` from the reviewed plan step (`diffClaim`: targets, epochs, incentives, returns, withheld credit). Nothing is sent.
-   - `confirmPreparedClaim()` re-simulates right before the wallet. Any difference from the confirmed summary, or a higher ETH value, sends nothing: the new summary is shown for a renewed confirmation (`confirmation-required`). A lower value is accepted.
+   - `confirmPreparedClaim()` re-simulates right before the wallet. Any difference from the confirmed summary, or a higher ETH value, sends nothing: the new summary is shown for a renewed confirmation (`confirmation-required`). A lower value is accepted. A final live cursor check withholds the wallet request if any target advanced during preparation.
    - A simulation revert refreshes the plan. A `concurrent` change **stops for review** (`claims-changed`, or `nothing-to-claim`): nothing is rebuilt and sent automatically.
    - `discardPreparedClaim()`, closing the modal, or unmounting drops a preparation in flight.
    - A confirmed claim records `claimedThroughOfPrepared(summary)` (each window's end), then the plan is refreshed.
-   - Claims in flight are kept per account in `pendingClaims`. A sent claim's entry carries its `claimedThrough` from `sending` on, so it can be reconciled by cursor. Receipt waits are bounded; unconfirmed hashes are polled; Dismiss is offered as before.
-   - **Reloads**: `store/persist.ts` saves `pendingClaims`, `pendingRetains` and `ownClaimedThrough` to `localStorage` and restores them on load. `preparing` is dropped, `waiting` becomes `unconfirmed`, `sending` stays (dismissable). Claims are refused until each entry is reconciled by receipt or cursors, or dismissed.
+   - Claims in flight are kept per account in `pendingClaims`. A sent claim carries its expected cursor advances for receipt handling. A receipt or proof that the transaction's sender nonce is consumed at the safe block clears the guard. If the receipt wait expires, the hash still blocks further sends and the receipt lookup continues when the modal is open. An on-chain cursor can be advanced by other callers.
+   - **Reloads**: `store/persist.ts` saves `pendingClaims`, `pendingRetains` and `ownClaimedThrough` to `localStorage` and restores them on load. `preparing` is dropped, `waiting` becomes `unconfirmed`, `sending` stays (dismissable). A hashless request left by a reload can be cleared after checking the wallet.
 4. `components/Donate/ClaimStakingIncentivesModal.tsx` + `ClaimPlanPreview.tsx`.
    - The modal previews incentives, returns (including withheld credit) and transactions, and explains each contract's cursor advances (`describeTargetPlan`).
    - Unverified contracts are listed as not in the plan.
@@ -83,7 +82,7 @@ Staking incentives are claimed via the `Dispenser.claimStakingIncentivesBatch` c
 - It has **no pause check** (verified source). `getRetainAvailability` is its own: unverified on a failed read; unavailable without a cursor, with nothing left, or (for a non-zero return) before activation (`Tokenomics.dispenser()`).
 - `useRetain` simulates `retain()`, then re-reads the cursor and expected return **right before dispatch**. If either changed, nothing is sent, `revision` holds the shown and revised next transaction, and the UI shows both.
 - A send records `expected` (window and return) in `pendingRetains`, persisted across reloads. The receipt, immediate or late, is **reconciled**: the `Retained` amount and the re-read cursor are compared with `expected` (`matches`).
-- An entry with no usable receipt (a `sending` left by a reload, or a dropped hash) is settled once the cursor passes its window (`reconciled-by-cursor`), or dismissed.
+- Closing the modal cancels an in-progress preparation. Once a wallet request goes out, receipt handling continues. Pending hashes block further sends even if the cursor advances.
 
 ### Arbitrum Bridge Payload (Orbit chains)
 

@@ -7,7 +7,6 @@ import {
   clearState,
   governReducer,
   pruneOwnClaims,
-  reconcilePendingClaims,
   recordOwnClaims,
   setPendingClaim,
   setStakingContracts,
@@ -123,7 +122,7 @@ describe('govern slice', () => {
 
     expect(state.ownClaimedThrough).toEqual({ [STAKING_CONTRACT]: 10 });
   });
-  describe('nominee keys and reconciliation (review B5, B7)', () => {
+  describe('nominee keys', () => {
     it('keeps own claims of one address on two chains apart', () => {
       const address = '0x00000000000000000000000000000000000000cc';
       const state = governReducer(
@@ -134,43 +133,6 @@ describe('govern slice', () => {
         [nomineeKey(100, address)]: 10,
         [nomineeKey(137, address)]: 3,
       });
-    });
-
-    it('settles a sent claim once fresh cursors reached every window, recording its cursors', () => {
-      let state = write(undefined, ACCOUNT, 1, {
-        status: 'unconfirmed',
-        hash: '0xhash',
-        claimedThrough: { [STAKING_CONTRACT]: 10, [OTHER_CONTRACT]: 4 },
-      });
-      state = write(state, ACCOUNT, 2, {
-        status: 'sending',
-        claimedThrough: { [UNREAD_CONTRACT]: 7 },
-      });
-
-      state = governReducer(
-        state,
-        reconcilePendingClaims({
-          account: ACCOUNT,
-          cursors: { [STAKING_CONTRACT]: 10, [OTHER_CONTRACT]: 5, [UNREAD_CONTRACT]: 6 },
-        }),
-      );
-
-      expect(state.pendingClaims[ACCOUNT]).toEqual([
-        { status: 'sending', claimedThrough: { [UNREAD_CONTRACT]: 7 }, run: 2 },
-      ]);
-      expect(state.ownClaimedThrough).toEqual({ [STAKING_CONTRACT]: 10, [OTHER_CONTRACT]: 4 });
-    });
-
-    it('keeps a claim whose window one cursor has not reached', () => {
-      let state = write(undefined, ACCOUNT, 1, {
-        status: 'sending',
-        claimedThrough: { [STAKING_CONTRACT]: 10, [OTHER_CONTRACT]: 4 },
-      });
-      state = governReducer(
-        state,
-        reconcilePendingClaims({ account: ACCOUNT, cursors: { [STAKING_CONTRACT]: 10 } }),
-      );
-      expect(state.pendingClaims[ACCOUNT]).toHaveLength(1);
     });
   });
 });
