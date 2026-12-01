@@ -129,7 +129,11 @@ describe('quoteChainClaims', () => {
   it('attaches no value and no payload to an Orbit chain whose incentives are all zero', async () => {
     mockChainState([{}], [[ZERO, ZERO]]);
 
-    const [quote] = await quoteChainClaims([[ARBITRUM], [[target(1), target(2)]]], ACCOUNT);
+    const [quote] = await quoteChainClaims(
+      [[ARBITRUM], [[target(1), target(2)]]],
+      ACCOUNT,
+      BigInt(1),
+    );
 
     expect(quote).toMatchObject({ sendsMessage: false, value: ZERO, bridgePayload: '0x' });
     expect(mockGetArbitrumBridgePayload).not.toHaveBeenCalled();
@@ -138,7 +142,7 @@ describe('quoteChainClaims', () => {
   it('charges the message and token costs for a positive incentive bridged as fresh OLAS', async () => {
     mockChainState([{}], [[OLAS]]);
 
-    const [quote] = await quoteChainClaims([[ARBITRUM], [[target(1)]]], ACCOUNT);
+    const [quote] = await quoteChainClaims([[ARBITRUM], [[target(1)]]], ACCOUNT, BigInt(1));
 
     expect(quote).toMatchObject({
       sendsMessage: true,
@@ -150,7 +154,7 @@ describe('quoteChainClaims', () => {
   it('still charges the message when withheld OLAS covers the whole incentive', async () => {
     mockChainState([{ withheld: OLAS * BigInt(2) }], [[OLAS]]);
 
-    const [quote] = await quoteChainClaims([[ARBITRUM], [[target(1)]]], ACCOUNT);
+    const [quote] = await quoteChainClaims([[ARBITRUM], [[target(1)]]], ACCOUNT, BigInt(1));
 
     expect(quote).toMatchObject({ value: MESSAGE_COST });
   });
@@ -158,7 +162,7 @@ describe('quoteChainClaims', () => {
   it('charges the token cost when withheld OLAS covers only part of the incentive', async () => {
     mockChainState([{ withheld: OLAS / BigInt(2) }], [[OLAS]]);
 
-    const [quote] = await quoteChainClaims([[ARBITRUM], [[target(1)]]], ACCOUNT);
+    const [quote] = await quoteChainClaims([[ARBITRUM], [[target(1)]]], ACCOUNT, BigInt(1));
 
     expect(quote.value).toBe(MESSAGE_COST + TOKEN_COST);
   });
@@ -166,7 +170,7 @@ describe('quoteChainClaims', () => {
   it('does not charge the token cost when withheld OLAS equals the incentive exactly', async () => {
     mockChainState([{ withheld: OLAS }], [[OLAS]]);
 
-    const [quote] = await quoteChainClaims([[ARBITRUM], [[target(1)]]], ACCOUNT);
+    const [quote] = await quoteChainClaims([[ARBITRUM], [[target(1)]]], ACCOUNT, BigInt(1));
 
     expect(quote.value).toBe(MESSAGE_COST);
   });
@@ -174,7 +178,11 @@ describe('quoteChainClaims', () => {
   it('charges the token cost when targets each below the withheld amount exceed it together', async () => {
     mockChainState([{ withheld: OLAS }], [[(OLAS * BigInt(3)) / BigInt(4), OLAS / BigInt(2)]]);
 
-    const [quote] = await quoteChainClaims([[ARBITRUM], [[target(1), target(2)]]], ACCOUNT);
+    const [quote] = await quoteChainClaims(
+      [[ARBITRUM], [[target(1), target(2)]]],
+      ACCOUNT,
+      BigInt(1),
+    );
 
     expect(quote.value).toBe(MESSAGE_COST + TOKEN_COST);
   });
@@ -182,7 +190,7 @@ describe('quoteChainClaims', () => {
   it('names the chain when the Dispenser has no deposit processor for it', async () => {
     mockReadContracts.mockResolvedValueOnce([zeroAddress]).mockResolvedValueOnce([ZERO]);
 
-    await expect(quoteChainClaims([[ARBITRUM], [[target(1)]]], ACCOUNT)).rejects.toThrow(
+    await expect(quoteChainClaims([[ARBITRUM], [[target(1)]]], ACCOUNT, BigInt(1))).rejects.toThrow(
       'No deposit processor is registered on the Dispenser for chain 42161',
     );
     expect(mockReadContracts).toHaveBeenCalledTimes(2);
@@ -200,6 +208,7 @@ describe('quoteChainClaims', () => {
           [[target(1)], [target(2)]],
         ],
         ACCOUNT,
+        BigInt(1),
       ),
     ).rejects.toThrow('No deposit processor is registered on the Dispenser for chain 42161');
   });
@@ -221,6 +230,7 @@ describe('quoteChainClaims', () => {
           [[target(1)], [target(2)]],
         ],
         ACCOUNT,
+        BigInt(1),
       );
 
       expect(quotes[1].value).toBe(expected);
@@ -236,6 +246,7 @@ describe('quoteChainClaims', () => {
         [[target(1)], [target(2)]],
       ],
       ACCOUNT,
+      BigInt(1),
     );
 
     expect(mockGetArbitrumBridgePayload).toHaveBeenCalledWith(
@@ -257,6 +268,7 @@ describe('quoteChainClaims', () => {
         [[target(1)], [target(2)]],
       ],
       ACCOUNT,
+      BigInt(1),
     );
 
     expect(mockGetArbitrumBridgePayload).toHaveBeenCalledWith(
@@ -282,7 +294,7 @@ describe('quoteChainClaims', () => {
       ],
     });
 
-    const quote = quoteChainClaims([[GNOSIS], [[target(1)]]], ACCOUNT);
+    const quote = quoteChainClaims([[GNOSIS], [[target(1)]]], ACCOUNT, BigInt(1));
 
     await expect(quote).rejects.toBeInstanceOf(QuoteCallRevertedError);
     await expect(quote).rejects.toThrow(
@@ -319,6 +331,7 @@ describe('quoteChainClaims', () => {
           [[target(1)], [target(2), target(3)]],
         ],
         ACCOUNT,
+        BigInt(1),
       ),
     ).rejects.toThrow(
       `calculateStakingIncentives reverted for staking target ${target(3)} on chain ${ARBITRUM}: Paused()`,
@@ -345,7 +358,7 @@ describe('quoteChainClaims', () => {
       ],
     });
 
-    await expect(quoteChainClaims([[GNOSIS], [[target(1)]]], ACCOUNT)).rejects.toThrow(
+    await expect(quoteChainClaims([[GNOSIS], [[target(1)]]], ACCOUNT, BigInt(1))).rejects.toThrow(
       `checkpointNominee reverted for staking target ${target(1)} on chain ${GNOSIS}: ${reason}`,
     );
   });
@@ -359,7 +372,7 @@ describe('quoteChainClaims', () => {
       ],
     });
 
-    await expect(quoteChainClaims([[GNOSIS], [[target(1)]]], ACCOUNT)).rejects.toThrow(
+    await expect(quoteChainClaims([[GNOSIS], [[target(1)]]], ACCOUNT, BigInt(1))).rejects.toThrow(
       `checkpointNominee reverted for staking target ${target(1)} on chain ${GNOSIS}: no revert data`,
     );
   });
@@ -378,7 +391,7 @@ describe('quoteChainClaims', () => {
       ],
     });
 
-    await expect(quoteChainClaims([[GNOSIS], [[target(1)]]], ACCOUNT)).rejects.toThrow(
+    await expect(quoteChainClaims([[GNOSIS], [[target(1)]]], ACCOUNT, BigInt(1))).rejects.toThrow(
       `checkpointNominee reverted for staking target ${target(1)} on chain ${GNOSIS}: no revert data`,
     );
   });
@@ -388,7 +401,7 @@ describe('quoteChainClaims', () => {
     const cause = new Error('could not detect network');
     mockGetArbitrumBridgePayload.mockRejectedValue(cause);
 
-    const quote = quoteChainClaims([[ARBITRUM], [[target(1)]]], ACCOUNT);
+    const quote = quoteChainClaims([[ARBITRUM], [[target(1)]]], ACCOUNT, BigInt(1));
 
     await expect(quote).rejects.toThrow(
       `Could not quote the bridge for chain ${ARBITRUM}: could not detect network`,
@@ -405,6 +418,7 @@ describe('quoteChainClaims', () => {
         [[target(1)], [target(2)]],
       ],
       ACCOUNT,
+      BigInt(1),
     );
 
     expect(quotes.map(({ value }) => value)).toEqual([ZERO, MESSAGE_COST + TOKEN_COST]);
@@ -414,7 +428,7 @@ describe('quoteChainClaims', () => {
   it('estimates the Orbit bridge on the targets with a positive incentive and their amounts', async () => {
     mockChainState([{ processor: ARBITRUM_DEPOSIT_PROCESSOR }], [[ZERO, OLAS, ZERO]]);
 
-    await quoteChainClaims([[ARBITRUM], [[target(1), target(2), target(3)]]], ACCOUNT);
+    await quoteChainClaims([[ARBITRUM], [[target(1), target(2), target(3)]]], ACCOUNT, BigInt(1));
 
     expect(mockGetArbitrumBridgePayload).toHaveBeenCalledWith(
       [{ target: target(2), amount: OLAS }],
@@ -426,7 +440,7 @@ describe('quoteChainClaims', () => {
   it('checkpoints each nominee before calculating its incentive with the processor decimals', async () => {
     mockChainState([{ bridgingDecimals: BigInt(8) }], [[OLAS, OLAS]]);
 
-    await quoteChainClaims([[GNOSIS], [[target(1), target(2)]]], ACCOUNT);
+    await quoteChainClaims([[GNOSIS], [[target(1), target(2)]]], ACCOUNT, BigInt(1));
 
     const aggregate = simulatedParams('aggregate3');
     const calls = aggregate.args[0] as { target: Address; callData: Hex }[];
@@ -468,6 +482,7 @@ describe('quoteChainClaims', () => {
         [[target(1)], [target(2)]],
       ],
       ACCOUNT,
+      BigInt(1),
     );
 
     const [processorReads, withheldReads, decimalsReads] = mockReadContracts.mock.calls.map(
@@ -510,6 +525,7 @@ describe('quoteChainClaims', () => {
         [[target(1)], [target(2)]],
       ],
       ACCOUNT,
+      BigInt(1),
     );
 
     const aggregate = simulatedParams('aggregate3');
@@ -529,7 +545,7 @@ describe('prepareClaim', () => {
       [[target(1)], [target(2)]],
     ];
 
-    const prepared = await prepareClaim(batch, ACCOUNT);
+    const prepared = await prepareClaim(batch, ACCOUNT, BigInt(1));
 
     expect(prepared.batch).toEqual(batch);
     const claim = simulatedParams('claimStakingIncentivesBatch');
@@ -556,7 +572,7 @@ describe('prepareClaim', () => {
       [[target(1)], [target(2)]],
     ];
 
-    await prepareClaim(batch, ACCOUNT);
+    await prepareClaim(batch, ACCOUNT, BigInt(1));
 
     const claim = simulatedParams('claimStakingIncentivesBatch');
     expect(claim.args[4]).toEqual([MESSAGE_COST, MESSAGE_COST + TOKEN_COST]);
@@ -567,7 +583,7 @@ describe('prepareClaim', () => {
     mockChainState([{}], [[OLAS]]);
     mockEstimateGas.mockResolvedValue(BigInt(123));
 
-    const { request } = await prepareClaim([[GNOSIS], [[target(1)]]], ACCOUNT);
+    const { request } = await prepareClaim([[GNOSIS], [[target(1)]]], ACCOUNT, BigInt(1));
 
     const simulated = simulatedParams('claimStakingIncentivesBatch');
     expect(mockEstimateGas).toHaveBeenCalledWith({}, simulated);
@@ -579,7 +595,7 @@ describe('prepareClaim', () => {
     const revert = new Error('estimate reverted');
     mockEstimateGas.mockRejectedValue(revert);
 
-    await expect(prepareClaim([[GNOSIS], [[target(1)]]], ACCOUNT)).rejects.toBe(revert);
+    await expect(prepareClaim([[GNOSIS], [[target(1)]]], ACCOUNT, BigInt(1))).rejects.toBe(revert);
   });
 });
 

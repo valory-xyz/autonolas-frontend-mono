@@ -18,6 +18,13 @@ export type PendingClaimStatus =
  */
 export type PendingClaim = { run: number } & PendingClaimStatus;
 
+/** A `retain()` in flight, kept across modal mounts so a reopened modal cannot send another. */
+export type PendingRetain =
+  | { status: 'preparing' }
+  | { status: 'sending' }
+  | { status: 'waiting'; hash: Hex }
+  | { status: 'unconfirmed'; hash: Hex };
+
 interface GovernState {
   isStakingContractsLoading: boolean;
   stakingContracts: StakingContract[];
@@ -29,6 +36,7 @@ interface GovernState {
   pendingClaims: Partial<Record<Address, PendingClaim[]>>;
   /** Claim cursors this user's confirmed claims advanced to, kept across modal mounts. */
   ownClaimedThrough: Cursors;
+  pendingRetains: Partial<Record<Address, PendingRetain>>;
 }
 
 const initialState: GovernState = {
@@ -40,6 +48,7 @@ const initialState: GovernState = {
   lastUserVote: null,
   pendingClaims: {},
   ownClaimedThrough: {},
+  pendingRetains: {},
 };
 
 export const governSlice = createSlice({
@@ -62,6 +71,7 @@ export const governSlice = createSlice({
       ...initialState,
       pendingClaims: state.pendingClaims,
       ownClaimedThrough: state.ownClaimedThrough,
+      pendingRetains: state.pendingRetains,
     }),
     clearUserState: (state) => {
       state.userVotes = initialState.userVotes;
@@ -88,6 +98,14 @@ export const governSlice = createSlice({
       else if (index !== -1) entries.splice(index, 1);
       if (entries.length > 0) state.pendingClaims[account] = entries;
       else delete state.pendingClaims[account];
+    },
+    setPendingRetain: (
+      state,
+      action: PayloadAction<{ account: Address; pending: PendingRetain | null }>,
+    ) => {
+      const { account, pending } = action.payload;
+      if (pending) state.pendingRetains[account] = pending;
+      else delete state.pendingRetains[account];
     },
     /** Merges a confirmed claim's cursors; recording one twice changes nothing. */
     recordOwnClaims: (state, action: PayloadAction<Cursors>) => {
@@ -118,6 +136,7 @@ export const {
   clearUserState,
   setProposalVotes,
   setPendingClaim,
+  setPendingRetain,
   recordOwnClaims,
   pruneOwnClaims,
 } = governSlice.actions;

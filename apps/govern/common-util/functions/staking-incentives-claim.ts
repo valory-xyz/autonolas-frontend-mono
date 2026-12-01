@@ -47,10 +47,9 @@ export type ClaimError =
   | { kind: 'nothing-to-claim' }
   | { kind: 'wallet-rejected' }
   | { kind: 'reverted-after-simulation' }
+  | { kind: 'quote-changed' }
   | { kind: 'other'; message: string };
 
-// Each batch claims one epoch per target; a target owed more epochs appears in later batches.
-const NUM_CLAIMED_EPOCHS = BigInt(1);
 const MULTICALL3_ADDRESS = mainnet.contracts.multicall3.address;
 const DEPOSIT_PROCESSOR_ABI = parseAbi(['function getBridgingDecimals() view returns (uint256)']);
 const CHECKPOINT_NOMINEE_ABI = parseAbi([
@@ -62,7 +61,7 @@ const dispenserParams = {
   chainId: MAINNET_CHAIN_ID,
 } as const;
 
-type ChainState = { processor: Address; bridgingDecimals: bigint; withheldAmount: bigint };
+export type ChainState = { processor: Address; bridgingDecimals: bigint; withheldAmount: bigint };
 
 /**
  * A quote sub-call reverted. Multicall3 would hide the reason behind "Multicall3: call failed",
@@ -89,7 +88,7 @@ const decodeCallRevert = (abi: Parameters<typeof decodeErrorResult>[0]['abi'], d
   }
 };
 
-const readChainStates = async (chainIds: number[]): Promise<ChainState[]> => {
+export const readChainStates = async (chainIds: number[]): Promise<ChainState[]> => {
   const [processors, withheldAmounts] = await Promise.all([
     readContracts(wagmiConfig, {
       allowFailure: false,
@@ -143,6 +142,7 @@ const readIncentives = async (
   [chainIds, stakingTargets]: ClaimBatch,
   states: ChainState[],
   account: Address,
+  numClaimedEpochs: bigint,
 ): Promise<bigint[][]> => {
   const calls = chainIds.flatMap((chainId, i) =>
     stakingTargets[i].flatMap((target) => [
@@ -161,7 +161,7 @@ const readIncentives = async (
         callData: encodeFunctionData({
           abi: DISPENSER.abi,
           functionName: 'calculateStakingIncentives',
-          args: [NUM_CLAIMED_EPOCHS, BigInt(chainId), target, states[i].bridgingDecimals],
+          args: [numClaimedEpochs, BigInt(chainId), target, states[i].bridgingDecimals],
         }),
       },
     ]),
@@ -209,10 +209,11 @@ const readIncentives = async (
 export const quoteChainClaims = async (
   batch: ClaimBatch,
   account: Address,
+  numClaimedEpochs: bigint,
 ): Promise<ChainClaimQuote[]> => {
   const [chainIds, stakingTargets] = batch;
   const states = await readChainStates(chainIds);
-  const incentives = await readIncentives(batch, states, account);
+  const incentives = await readIncentives(batch, states, account, numClaimedEpochs);
 
   return Promise.all(
     chainIds.map(async (chainId, i): Promise<ChainClaimQuote> => {
@@ -259,13 +260,17 @@ export const quoteChainClaims = async (
  * The estimate runs the claim again, so a claim that moved meanwhile reverts here too. Returns
  * the batch it simulated, which is the one a confirmed claim records.
  */
-export const prepareClaim = async (batch: ClaimBatch, account: Address) => {
-  const quotes = await quoteChainClaims(batch, account);
+export const prepareClaim = async (
+  batch: ClaimBatch,
+  account: Address,
+  numClaimedEpochs: bigint,
+) => {
+  const quotes = await quoteChainClaims(batch, account, numClaimedEpochs);
   const params = {
     ...dispenserParams,
     functionName: 'claimStakingIncentivesBatch' as const,
     args: [
-      NUM_CLAIMED_EPOCHS,
+      numClaimedEpochs,
       quotes.map(({ chainId }) => BigInt(chainId)),
       quotes.map(({ targets }) => targets),
       quotes.map(({ bridgePayload }) => bridgePayload),

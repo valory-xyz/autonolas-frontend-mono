@@ -1,0 +1,305 @@
+import type { ReactNode } from 'react';
+import { Provider } from 'react-redux';
+import { configureStore } from '@reduxjs/toolkit';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { act, renderHook, waitFor } from '@testing-library/react';
+import {
+  type Address,
+  type Hex,
+  TransactionReceiptNotFoundError,
+  WaitForTransactionReceiptTimeoutError,
+} from 'viem';
+
+import { governReducer } from 'store/govern';
+import type { RetainEpoch, RetainState } from 'common-util/functions/retain';
+
+import { RETAIN_RECEIPT_POLL_MS, useRetain } from './useRetain';
+
+const ACCOUNT: Address = '0x00000000000000000000000000000000000000aa';
+const DISPENSER: Address = '0x78Bd94F48CAe623CC74828eCbFEBE3bDF428D83D';
+const HASH = '0xretainhash' as Hex;
+const E = BigInt(10) ** BigInt(18);
+
+jest.mock('wagmi', () => ({ useAccount: () => ({ address: ACCOUNT }) }));
+jest.mock('common-util/config/wagmi', () => ({ wagmiConfig: {} }));
+jest.mock('common-util/constants/addresses', () => ({
+  DISPENSER_ADDRESS: '0x78Bd94F48CAe623CC74828eCbFEBE3bDF428D83D',
+  VOTE_WEIGHTING_ADDRESS: '0xe8748e2CE2a4621425499bd26Aa8EF95Cf0C0730',
+}));
+
+const mockWriteContract = jest.fn();
+const mockWaitForReceipt = jest.fn();
+const mockGetReceipt = jest.fn();
+jest.mock('@wagmi/core', () => ({
+  writeContract: (...args: unknown[]) => mockWriteContract(...args),
+  getPublicClient: () => ({
+    waitForTransactionReceipt: (...args: unknown[]) => mockWaitForReceipt(...args),
+    getTransactionReceipt: (...args: unknown[]) => mockGetReceipt(...args),
+  }),
+  readContracts: jest.fn(),
+  readContract: jest.fn(),
+  simulateContract: jest.fn(),
+}));
+
+const mockReadRetainState = jest.fn();
+const mockPrepareRetain = jest.fn();
+const mockGetRetainedAmount = jest.fn();
+jest.mock('common-util/functions/retain', () => ({
+  ...jest.requireActual('common-util/functions/retain'),
+  readRetainState: (...args: unknown[]) => mockReadRetainState(...args),
+  prepareRetain: (...args: unknown[]) => mockPrepareRetain(...args),
+  getRetainedAmount: (...args: unknown[]) => mockGetRetainedAmount(...args),
+}));
+
+const epoch = (n: number, weight = E / BigInt(4)): RetainEpoch => ({
+  epoch: n,
+  stakingIncentive: BigInt(100) * E,
+  refunded: false,
+  weight,
+  totalWeight: BigInt(1000),
+});
+const state = (overrides: Partial<RetainState> = {}): RetainState => ({
+  cursor: 51,
+  epochCounter: 53,
+  maxNumClaimingEpochs: 1,
+  retainer: `0x${'0'.repeat(60)}dead` as Hex,
+  tokenomicsDispenser: DISPENSER,
+  epochs: [epoch(51), epoch(52)],
+  ...overrides,
+});
+
+let store = configureStore({ reducer: { govern: governReducer } });
+let queryClient = new QueryClient();
+const wrapper = ({ children }: { children: ReactNode }) => (
+  <Provider store={store}>
+    <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+  </Provider>
+);
+
+const setup = async () => {
+  const onNotice = jest.fn();
+  const hook = renderHook(() => useRetain({ onNotice }), { wrapper });
+  await waitFor(() => expect(hook.result.current.availability.status).not.toBe('checking'));
+  return { onNotice, ...hook };
+};
+
+const pending = () => store.getState().govern.pendingRetains[ACCOUNT];
+
+beforeEach(() => {
+  jest.clearAllMocks();
+  jest.useRealTimers();
+  jest.spyOn(console, 'error').mockImplementation(() => undefined);
+  store = configureStore({ reducer: { govern: governReducer } });
+  queryClient = new QueryClient();
+  mockReadRetainState.mockResolvedValue(state());
+  mockPrepareRetain.mockResolvedValue({ functionName: 'retain', gas: BigInt(1) });
+  mockWriteContract.mockResolvedValue(HASH);
+  mockWaitForReceipt.mockResolvedValue({ status: 'success', logs: [] });
+  mockGetRetainedAmount.mockReturnValue(BigInt(25) * E);
+  mockGetReceipt.mockRejectedValue(new TransactionReceiptNotFoundError({ hash: HASH }));
+});
+afterEach(() => jest.restoreAllMocks());
+
+describe('useRetain availability', () => {
+  it('is available with a preview of the eligible range and expected return', async () => {
+    const { result } = await setup();
+    expect(result.current.availability).toEqual({ status: 'available' });
+    expect(result.current.preview).toMatchObject({
+      fromEpoch: 51,
+      toEpoch: 53,
+      totalReturn: BigInt(50) * E,
+    });
+  });
+
+  it('is unverified ("Unable to verify availability") when the state read fails', async () => {
+    mockReadRetainState.mockRejectedValue(new Error('RPC down'));
+    const { result } = await setup();
+    expect(result.current.availability).toMatchObject({
+      status: 'unverified',
+      reason: expect.stringContaining('Unable to verify availability'),
+    });
+  });
+
+  it('turns unverified when a poll fails after a good read', async () => {
+    const { result } = await setup();
+    expect(result.current.availability.status).toBe('available');
+    mockReadRetainState.mockRejectedValue(new Error('RPC down'));
+
+    await act(async () => {
+      await queryClient.refetchQueries();
+    });
+
+    await waitFor(() => expect(result.current.availability.status).toBe('unverified'));
+    // The stale preview stays visible, but the button is disabled by availability.
+    expect(result.current.preview).not.toBeNull();
+  });
+
+  it('is unavailable before activation for a non-zero return', async () => {
+    mockReadRetainState.mockResolvedValue(
+      state({ tokenomicsDispenser: '0x5650300fCBab43A0D7D02F8Cb5d0f039402593f0' }),
+    );
+    const { result } = await setup();
+    expect(result.current.availability).toMatchObject({ status: 'unavailable' });
+  });
+});
+
+describe('useRetain flow', () => {
+  it('re-reads, simulates, sends once, and reports the Retained amount', async () => {
+    const { result, onNotice } = await setup();
+
+    await act(() => result.current.retain());
+
+    // Initial read plus the re-read right before the wallet, plus the refresh after confirmation.
+    expect(mockReadRetainState).toHaveBeenCalledTimes(3);
+    expect(mockPrepareRetain).toHaveBeenCalledWith(ACCOUNT);
+    expect(mockWriteContract).toHaveBeenCalledTimes(1);
+    expect(onNotice).toHaveBeenCalledWith({
+      kind: 'confirmed',
+      hash: HASH,
+      returned: BigInt(25) * E,
+    });
+    expect(pending()).toBeUndefined();
+  });
+
+  it('does not open the wallet when the re-read finds nothing left (a concurrent retain)', async () => {
+    const { result, onNotice } = await setup();
+    mockReadRetainState.mockResolvedValue(state({ cursor: 53, epochs: [] }));
+
+    await act(() => result.current.retain());
+
+    expect(mockPrepareRetain).not.toHaveBeenCalled();
+    expect(mockWriteContract).not.toHaveBeenCalled();
+    expect(onNotice).toHaveBeenCalledWith({
+      kind: 'unavailable',
+      reason: expect.stringContaining('Nothing to retain'),
+    });
+    expect(pending()).toBeUndefined();
+  });
+
+  it('does not open the wallet when the re-read fails', async () => {
+    const { result, onNotice } = await setup();
+    mockReadRetainState.mockRejectedValue(new Error('RPC down'));
+
+    await act(() => result.current.retain());
+
+    expect(mockWriteContract).not.toHaveBeenCalled();
+    expect(onNotice).toHaveBeenCalledWith({
+      kind: 'unavailable',
+      reason: expect.stringContaining('Unable to verify availability'),
+    });
+  });
+
+  it('does not open the wallet when the next transaction changed since the preview', async () => {
+    const { result, onNotice } = await setup();
+    // Someone retained epoch 51 meanwhile: the next transaction is now epoch 52.
+    mockReadRetainState.mockResolvedValue(state({ cursor: 52, epochs: [epoch(52)] }));
+
+    await act(() => result.current.retain());
+
+    expect(mockWriteContract).not.toHaveBeenCalled();
+    expect(onNotice).toHaveBeenCalledWith({ kind: 'preview-changed' });
+    await waitFor(() => expect(result.current.preview?.fromEpoch).toBe(52));
+  });
+
+  it('does not open the wallet when the simulation reverts', async () => {
+    const { result, onNotice } = await setup();
+    mockPrepareRetain.mockRejectedValue(new Error('Overflow(53, 52)'));
+
+    await act(() => result.current.retain());
+
+    expect(mockWriteContract).not.toHaveBeenCalled();
+    expect(onNotice).toHaveBeenCalledWith({ kind: 'other', message: 'Overflow(53, 52)' });
+    expect(pending()).toBeUndefined();
+  });
+
+  it('refuses a second retain while one is in flight, across remounts', async () => {
+    let settle: (value: unknown) => void = () => undefined;
+    mockWaitForReceipt.mockReturnValue(
+      new Promise((resolve) => {
+        settle = resolve;
+      }),
+    );
+    const first = await setup();
+    let retaining: Promise<void> = Promise.resolve();
+    await act(async () => {
+      retaining = first.result.current.retain();
+    });
+    await waitFor(() => expect(pending()).toEqual({ status: 'waiting', hash: HASH }));
+    first.unmount();
+
+    const reopened = await setup();
+    await act(() => reopened.result.current.retain());
+
+    expect(reopened.onNotice).toHaveBeenCalledWith({ kind: 'already-in-flight', hash: HASH });
+    expect(mockWriteContract).toHaveBeenCalledTimes(1);
+    expect(reopened.result.current.pendingHash).toBe(HASH);
+
+    await act(async () => {
+      settle({ status: 'success', logs: [] });
+      await retaining;
+    });
+    expect(pending()).toBeUndefined();
+  });
+
+  it('keeps an unconfirmed retain pending, then reports its late receipt', async () => {
+    mockWaitForReceipt.mockRejectedValue(new WaitForTransactionReceiptTimeoutError({ hash: HASH }));
+    // The first lookup misses; a later poll finds it.
+    mockGetReceipt
+      .mockRejectedValueOnce(new TransactionReceiptNotFoundError({ hash: HASH }))
+      .mockResolvedValue({ status: 'success', logs: [] });
+    jest.useFakeTimers({ advanceTimers: true });
+    const { result, onNotice } = await setup();
+
+    await act(() => result.current.retain());
+
+    expect(onNotice).toHaveBeenCalledWith({ kind: 'still-pending', hash: HASH });
+    expect(result.current.canDismissPendingRetain).toBe(true);
+    await waitFor(() => expect(mockGetReceipt).toHaveBeenCalledTimes(1));
+    expect(pending()).toEqual({ status: 'unconfirmed', hash: HASH });
+
+    await act(async () => {
+      jest.advanceTimersByTime(RETAIN_RECEIPT_POLL_MS);
+    });
+
+    await waitFor(() =>
+      expect(onNotice).toHaveBeenCalledWith({
+        kind: 'confirmed',
+        hash: HASH,
+        returned: BigInt(25) * E,
+      }),
+    );
+    expect(pending()).toBeUndefined();
+    expect(mockWriteContract).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports a reverted receipt and clears the entry', async () => {
+    mockWaitForReceipt.mockResolvedValue({ status: 'reverted', logs: [] });
+    const { result, onNotice } = await setup();
+
+    await act(() => result.current.retain());
+
+    expect(onNotice).toHaveBeenCalledWith({ kind: 'reverted', hash: HASH });
+    expect(pending()).toBeUndefined();
+  });
+
+  it('clears the entry when the wallet rejects, so the next retain can send', async () => {
+    const { UserRejectedRequestError } = jest.requireActual('viem');
+    mockWriteContract.mockRejectedValueOnce(new UserRejectedRequestError(new Error('no')));
+    const { result, onNotice } = await setup();
+
+    await act(() => result.current.retain());
+
+    expect(onNotice).toHaveBeenCalledWith({ kind: 'wallet-rejected' });
+    expect(pending()).toBeUndefined();
+  });
+
+  it('lets an unconfirmed retain be dismissed', async () => {
+    mockWaitForReceipt.mockRejectedValue(new Error('dropped'));
+    const { result } = await setup();
+    await act(() => result.current.retain());
+    expect(pending()).toEqual({ status: 'unconfirmed', hash: HASH });
+
+    act(() => result.current.dismissPendingRetain());
+    expect(pending()).toBeUndefined();
+  });
+});

@@ -9,11 +9,11 @@ import {
 } from 'viem';
 
 import { governReducer } from 'store/govern';
-import type { ClaimBatch } from 'common-util/functions/staking-incentives-claim';
-import type { CursorChange } from 'common-util/functions/claim-batches';
+import type { ClaimStep, CursorChange } from 'common-util/functions/claim-batches';
 
 import {
   PENDING_RECEIPT_POLL_MS,
+  quoteDiffersFromPlan,
   stillPendingMessage,
   useClaimStakingIncentivesBatch,
 } from './useClaimStakingIncentivesBatch';
@@ -55,17 +55,21 @@ jest.mock('common-util/functions/staking-incentives-claim', () => ({
       : { kind: 'other', message: error.message },
 }));
 
-const batch = (target: Address): ClaimBatch => [[100], [[target]]];
+const batch = (target: Address): ClaimStep => ({
+  batch: [[100], [[target]]],
+  numClaimedEpochs: 1,
+  entries: [],
+});
 const FIRST = batch('0x0000000000000000000000000000000000000001');
 const REBUILT = batch('0x0000000000000000000000000000000000000002');
-const prepared = (forBatch: ClaimBatch) => ({
-  quotes: forBatch[0].map((chainId, i) => ({ chainId, targets: forBatch[1][i] })),
-  batch: forBatch,
-  request: { args: forBatch, gas: BigInt(100) },
+const prepared = (forStep: ClaimStep) => ({
+  quotes: forStep.batch[0].map((chainId, i) => ({ chainId, targets: forStep.batch[1][i] })),
+  batch: forStep.batch,
+  request: { args: forStep.batch, gas: BigInt(100) },
 });
 
 /** What the batches hook would return: each batch's first target claimed through epoch 10. */
-const claimedThroughOf = (forBatch: ClaimBatch) => ({ [forBatch[1][0][0]]: 10 });
+const claimedThroughOf = (forStep: ClaimStep) => ({ [forStep.batch[1][0][0]]: 10 });
 
 // One store per test, shared by every mount in it, as the app shares one across modal reopens.
 let store = configureStore({ reducer: { govern: governReducer } });
@@ -73,13 +77,13 @@ const wrapper = ({ children }: { children: ReactNode }) => (
   <Provider store={store}>{children}</Provider>
 );
 
-const setup = (rebuiltBatches: ClaimBatch[] = [REBUILT], change: CursorChange = 'concurrent') => {
+const setup = (rebuiltBatches: ClaimStep[] = [REBUILT], change: CursorChange = 'concurrent') => {
   const props = {
     onSuccess: jest.fn(),
     onNotice: jest.fn(),
     onLateReceipt: jest.fn(),
     onReceiptLookupFailed: jest.fn(),
-    refetchClaimableBatches: jest.fn().mockResolvedValue({ batches: rebuiltBatches, change }),
+    refetchClaimableBatches: jest.fn().mockResolvedValue({ steps: rebuiltBatches, change }),
     onBatchesRebuilt: jest.fn(),
     getClaimedThrough: jest.fn(claimedThroughOf),
   };
@@ -143,7 +147,7 @@ describe('useClaimStakingIncentivesBatch', () => {
     );
   });
 
-  it('sends the simulated request once and reports success', async () => {
+  it('sends the simulated request once, reports success, then recalculates the plan', async () => {
     mockPrepareClaim.mockResolvedValue(prepared(FIRST));
     const { props, claim } = setup();
 
@@ -152,10 +156,14 @@ describe('useClaimStakingIncentivesBatch', () => {
     // The receipt is awaited on mainnet, whichever chain the wallet is on.
     expect(mockGetPublicClient).toHaveBeenCalledWith({}, { chainId: 1 });
 
-    expect(mockPrepareClaim).toHaveBeenCalledWith(FIRST, ACCOUNT);
-    expect(mockWriteContract).toHaveBeenCalledWith({}, { args: FIRST, gas: BigInt(100) });
+    expect(mockPrepareClaim).toHaveBeenCalledWith(FIRST.batch, ACCOUNT, BigInt(1));
+    expect(mockWriteContract).toHaveBeenCalledWith({}, { args: FIRST.batch, gas: BigInt(100) });
     expect(props.onSuccess).toHaveBeenCalledTimes(1);
-    expect(props.refetchClaimableBatches).not.toHaveBeenCalled();
+    // Once, after the confirmation: cursors and quotes are re-read before the next step.
+    expect(props.refetchClaimableBatches).toHaveBeenCalledTimes(1);
+    expect(props.onSuccess.mock.invocationCallOrder[0]).toBeLessThan(
+      props.refetchClaimableBatches.mock.invocationCallOrder[0],
+    );
   });
 
   it('rebuilds from fresh cursors after a concurrent claim and sends the rebuilt batch', async () => {
@@ -166,10 +174,11 @@ describe('useClaimStakingIncentivesBatch', () => {
 
     await claim();
 
-    expect(props.refetchClaimableBatches).toHaveBeenCalledTimes(1);
-    expect(props.onBatchesRebuilt).toHaveBeenCalledTimes(1);
-    expect(mockPrepareClaim).toHaveBeenLastCalledWith(REBUILT, ACCOUNT);
-    expect(mockWriteContract).toHaveBeenCalledWith({}, { args: REBUILT, gas: BigInt(100) });
+    // Once for the revert, once after the confirmation.
+    expect(props.refetchClaimableBatches).toHaveBeenCalledTimes(2);
+    expect(props.onBatchesRebuilt).toHaveBeenCalledTimes(2);
+    expect(mockPrepareClaim).toHaveBeenLastCalledWith(REBUILT.batch, ACCOUNT, BigInt(1));
+    expect(mockWriteContract).toHaveBeenCalledWith({}, { args: REBUILT.batch, gas: BigInt(100) });
     expect(props.onSuccess).toHaveBeenCalledTimes(1);
     // The batch that was sent, not the one the claim started from.
     expect(props.getClaimedThrough).toHaveBeenCalledWith(REBUILT);
@@ -209,7 +218,7 @@ describe('useClaimStakingIncentivesBatch', () => {
       .mockRejectedValueOnce(new RevertError('WrongAmount(1, 0)'));
     const { props, claim } = setup();
     props.refetchClaimableBatches
-      .mockResolvedValueOnce({ batches: [REBUILT], change: 'concurrent' })
+      .mockResolvedValueOnce({ steps: [REBUILT], change: 'concurrent' })
       .mockRejectedValueOnce(new Error('rate limited'));
 
     await claim();
@@ -232,8 +241,8 @@ describe('useClaimStakingIncentivesBatch', () => {
     mockPrepareClaim.mockRejectedValue(new RevertError('cursor moved'));
     const { props, claim } = setup();
     props.refetchClaimableBatches
-      .mockResolvedValueOnce({ batches: [REBUILT], change: 'concurrent' })
-      .mockResolvedValueOnce({ batches: [], change: 'concurrent' });
+      .mockResolvedValueOnce({ steps: [REBUILT], change: 'concurrent' })
+      .mockResolvedValueOnce({ steps: [], change: 'concurrent' });
 
     await claim();
 
@@ -292,7 +301,7 @@ describe('useClaimStakingIncentivesBatch', () => {
     const { props, claim } = setup();
     // An earlier own claim moved a cursor: no concurrent claim, but the shown list re-indexes.
     props.refetchClaimableBatches.mockResolvedValue({
-      batches: [REBUILT],
+      steps: [REBUILT],
       change: 'own-claims',
     });
 
@@ -308,7 +317,7 @@ describe('useClaimStakingIncentivesBatch', () => {
     mockWaitForTransactionReceipt.mockResolvedValue({ status: 'reverted', transactionHash: HASH });
     const { props, claim } = setup();
     props.refetchClaimableBatches.mockResolvedValue({
-      batches: [REBUILT],
+      steps: [REBUILT],
       change: 'own-claims',
     });
 
@@ -324,8 +333,8 @@ describe('useClaimStakingIncentivesBatch', () => {
       .mockRejectedValueOnce(new RevertError('WrongAmount(1, 0)'));
     const { props, claim } = setup();
     props.refetchClaimableBatches
-      .mockResolvedValueOnce({ batches: [REBUILT], change: 'concurrent' })
-      .mockResolvedValueOnce({ batches: [REBUILT], change: 'none' });
+      .mockResolvedValueOnce({ steps: [REBUILT], change: 'concurrent' })
+      .mockResolvedValueOnce({ steps: [REBUILT], change: 'none' });
 
     await claim();
 
@@ -761,7 +770,7 @@ describe('useClaimStakingIncentivesBatch', () => {
       expect(reopened.props.refetchClaimableBatches).not.toHaveBeenCalled();
     });
 
-    it("does not refresh for the mount's own claim confirming", async () => {
+    it("refreshes once for the mount's own claim, not again from the settle watcher", async () => {
       mockPrepareClaim.mockResolvedValue(prepared(FIRST));
       const settle = settleLater();
       const { props, result } = setup();
@@ -777,8 +786,7 @@ describe('useClaimStakingIncentivesBatch', () => {
       });
 
       expect(props.onSuccess).toHaveBeenCalledTimes(1);
-      expect(props.refetchClaimableBatches).not.toHaveBeenCalled();
-      expect(props.onBatchesRebuilt).not.toHaveBeenCalled();
+      expect(props.refetchClaimableBatches).toHaveBeenCalledTimes(1);
     });
 
     it('does not refresh when an earlier modal claim is dropped before it was sent', async () => {
@@ -903,7 +911,7 @@ describe('useClaimStakingIncentivesBatch', () => {
       });
     });
 
-    it.each<[string, () => void, ClaimBatch[]]>([
+    it.each<[string, () => void, ClaimStep[]]>([
       [
         'the prepare fails',
         () => mockPrepareClaim.mockRejectedValueOnce(new Error('rpc down')),
@@ -941,7 +949,10 @@ describe('useClaimStakingIncentivesBatch', () => {
       mockWriteContract.mockResolvedValue(HASH);
       await claim();
       expect(mockWriteContract).toHaveBeenCalledTimes(sendsBefore + 1);
-      expect(mockWriteContract).toHaveBeenLastCalledWith({}, { args: FIRST, gas: BigInt(100) });
+      expect(mockWriteContract).toHaveBeenLastCalledWith(
+        {},
+        { args: FIRST.batch, gas: BigInt(100) },
+      );
       expect(props.onNotice).not.toHaveBeenCalledWith(
         expect.objectContaining({ kind: 'already-in-flight' }),
       );
@@ -1060,7 +1071,7 @@ describe('useClaimStakingIncentivesBatch', () => {
         let ownAtRefresh: object | undefined;
         props.refetchClaimableBatches.mockImplementation(async () => {
           ownAtRefresh = ownClaims();
-          return { batches: [], change: 'none' };
+          return { steps: [], change: 'none' };
         });
         mockGetTransactionReceipt.mockResolvedValue({ status: 'success', transactionHash: HASH });
 
@@ -1240,6 +1251,88 @@ describe('useClaimStakingIncentivesBatch', () => {
         await poll();
         expect(mockGetTransactionReceipt).not.toHaveBeenCalled();
       });
+    });
+  });
+  describe('historical plan steps', () => {
+    const TARGET: Address = '0x0000000000000000000000000000000000000001';
+    const stepWith = (
+      incentive: bigint,
+      isUnverified = false,
+      numClaimedEpochs = 1,
+    ): ClaimStep => ({
+      batch: [[100], [[TARGET]]],
+      numClaimedEpochs,
+      entries: [{ target: TARGET, chainId: 100, incentive, isUnverified }],
+    });
+    const preparedWith = (step: ClaimStep, incentive: bigint) => ({
+      quotes: [{ chainId: 100, targets: [TARGET], incentives: [incentive] }],
+      batch: step.batch,
+      request: { args: step.batch, gas: BigInt(100) },
+    });
+
+    it("simulates with the step's live numClaimedEpochs", async () => {
+      const step = stepWith(BigInt(5), false, 3);
+      mockPrepareClaim.mockResolvedValue(preparedWith(step, BigInt(5)));
+      const { result } = setup();
+
+      await act(() => result.current.claimIncentivesForBatch(step));
+
+      expect(mockPrepareClaim).toHaveBeenCalledWith(step.batch, ACCOUNT, BigInt(3));
+      expect(mockWriteContract).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not open the wallet when the simulation differs from the preview', async () => {
+      const step = stepWith(BigInt(5));
+      mockPrepareClaim.mockResolvedValue(preparedWith(step, BigInt(4)));
+      const { props, result } = setup();
+
+      await act(() => result.current.claimIncentivesForBatch(step));
+
+      expect(mockWriteContract).not.toHaveBeenCalled();
+      expect(props.onNotice).toHaveBeenCalledWith({ kind: 'quote-changed' });
+      expect(props.refetchClaimableBatches).toHaveBeenCalledTimes(1);
+      // Nothing was sent, so the next claim may send.
+      expect(pendingStatuses()).toEqual([]);
+    });
+
+    it('does not compare an entry the plan marks unverified', async () => {
+      const step = stepWith(BigInt(5), true);
+      mockPrepareClaim.mockResolvedValue(preparedWith(step, BigInt(9)));
+      const { result } = setup();
+
+      await act(() => result.current.claimIncentivesForBatch(step));
+
+      expect(mockWriteContract).toHaveBeenCalledTimes(1);
+    });
+
+    it('records the cursor the confirmed step moved to', async () => {
+      const step = stepWith(BigInt(5));
+      mockPrepareClaim.mockResolvedValue(preparedWith(step, BigInt(5)));
+      const { props, result } = setup();
+
+      await act(() => result.current.claimIncentivesForBatch(step));
+
+      expect(props.getClaimedThrough).toHaveBeenCalledWith(step);
+      expect(ownClaims()).toEqual({ [TARGET]: 10 });
+    });
+  });
+
+  describe('quoteDiffersFromPlan', () => {
+    const T: Address = '0x00000000000000000000000000000000000000Ab';
+    const entry = { target: T, chainId: 100, incentive: BigInt(7), isUnverified: false };
+
+    it('matches targets case-insensitively and compares incentives', () => {
+      const quotes = [
+        { chainId: 100, targets: [T.toLowerCase() as Address], incentives: [BigInt(7)] },
+      ];
+      expect(quoteDiffersFromPlan({ entries: [entry] }, quotes)).toBe(false);
+      expect(quoteDiffersFromPlan({ entries: [{ ...entry, incentive: BigInt(8) }] }, quotes)).toBe(
+        true,
+      );
+    });
+
+    it('ignores a target missing from the quotes', () => {
+      expect(quoteDiffersFromPlan({ entries: [entry] }, [])).toBe(false);
     });
   });
 });

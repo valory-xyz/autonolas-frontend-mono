@@ -21,14 +21,18 @@ import { type RootState, useAppDispatch, useAppSelector } from 'store/index';
 import { MAINNET_CHAIN_ID } from 'common-util/constants/chains';
 import { wagmiConfig } from 'common-util/config/wagmi';
 import {
-  type ClaimBatch,
+  type ChainClaimQuote,
   type ClaimError,
   getUnclaimedReason,
   isContractRevert,
   prepareClaim,
   toClaimError,
 } from 'common-util/functions/staking-incentives-claim';
-import type { ClaimableBatchesRefresh, Cursors } from 'common-util/functions/claim-batches';
+import type {
+  ClaimableBatchesRefresh,
+  ClaimStep,
+  Cursors,
+} from 'common-util/functions/claim-batches';
 
 /** Long enough for a congested mainnet; past it the tx is reported as still pending, not resent. */
 export const RECEIPT_TIMEOUT_MS = 20 * 60 * 1000;
@@ -42,6 +46,22 @@ const NO_PENDING_CLAIMS: PendingClaim[] = [];
 
 const isSent = (entry: PendingClaim): entry is Extract<PendingClaim, { hash: Hex }> =>
   'hash' in entry;
+
+/**
+ * Whether the simulated quote differs from what the plan showed for this step. Entries the plan
+ * already marks unverified are not compared: their window was not fully quoted.
+ */
+export const quoteDiffersFromPlan = (
+  step: Pick<ClaimStep, 'entries'>,
+  quotes: Pick<ChainClaimQuote, 'chainId' | 'targets' | 'incentives'>[],
+) =>
+  step.entries.some((entry) => {
+    if (entry.isUnverified) return false;
+    const quote = quotes.find((q) => q.chainId === entry.chainId);
+    const index = quote?.targets.findIndex((t) => t.toLowerCase() === entry.target.toLowerCase());
+    if (!quote || index === undefined || index < 0 || !quote.incentives) return false;
+    return quote.incentives[index] !== entry.incentive;
+  });
 
 export const stillPendingMessage = (hash: Hex) =>
   `Transaction ${hash} is still pending. Check your wallet before claiming again.`;
@@ -64,10 +84,10 @@ type ClaimStakingIncentivesBatchProps = {
   onReceiptLookupFailed: (pending: { hash: Hex }) => void;
   /** Re-reads the claim cursors and resolves to the rebuilt batches. */
   refetchClaimableBatches: () => Promise<ClaimableBatchesRefresh>;
-  /** The batches were rebuilt, so the caller restarts from the first one. */
+  /** The plan was rebuilt, so the caller shows its first step. */
   onBatchesRebuilt: () => void;
   /** See `useClaimableNomineesBatches`' `getClaimedThrough`. */
-  getClaimedThrough: (batch: ClaimBatch) => Cursors;
+  getClaimedThrough: (step: ClaimStep) => Cursors;
 };
 
 export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatchProps) => {
@@ -192,31 +212,37 @@ export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatc
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [account, pendingClaims]);
 
-  /** The rebuilt batches after a revert from a `concurrent` change; rethrows anything else. */
-  const batchesAfterConcurrentRevert = async (error: unknown, logMessage: string) => {
+  /** The rebuilt steps after a revert from a `concurrent` change; rethrows anything else. */
+  const stepsAfterConcurrentRevert = async (error: unknown, logMessage: string) => {
     if (!isContractRevert(error)) throw error;
     console.error(logMessage, error);
     // The revert is rethrown as is: the refresh error as its `cause` would break viem's decoding.
-    const { batches, change } = await refreshBatches().catch((refreshError: unknown) => {
+    const { steps, change } = await refreshBatches().catch((refreshError: unknown) => {
       console.error('Failed to refresh the claimable batches after a revert', refreshError);
       throw error;
     });
     if (change !== 'concurrent') throw error;
-    return batches;
+    return steps;
   };
 
-  /** After a revert, a `concurrent` cursor change rebuilds once and retries the first batch. */
-  const prepareWithOneRebuild = async (batch: ClaimBatch, from: Address) => {
+  /** Simulates `step` with its own live `numClaimedEpochs`. */
+  const prepareStep = async (step: ClaimStep, from: Address) => {
+    const prepared = await prepareClaim(step.batch, from, BigInt(step.numClaimedEpochs));
+    return { ...prepared, step };
+  };
+
+  /** After a revert, a `concurrent` cursor change rebuilds once and retries the first step. */
+  const prepareWithOneRebuild = async (step: ClaimStep, from: Address) => {
     try {
-      return await prepareClaim(batch, from);
+      return await prepareStep(step, from);
     } catch (error) {
-      const [rebuiltBatch] = await batchesAfterConcurrentRevert(error, 'Claim simulation reverted');
-      if (!rebuiltBatch) return { kind: 'nothing-to-claim' } as const;
+      const [rebuiltStep] = await stepsAfterConcurrentRevert(error, 'Claim simulation reverted');
+      if (!rebuiltStep) return { kind: 'nothing-to-claim' } as const;
 
       try {
-        return await prepareClaim(rebuiltBatch, from);
+        return await prepareStep(rebuiltStep, from);
       } catch (retryError) {
-        const remaining = await batchesAfterConcurrentRevert(
+        const remaining = await stepsAfterConcurrentRevert(
           retryError,
           'Claim simulation reverted after the rebuild',
         );
@@ -227,7 +253,7 @@ export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatc
     }
   };
 
-  const claimIncentivesForBatch = async (batch: ClaimBatch) => {
+  const claimIncentivesForBatch = async (step: ClaimStep) => {
     if (!account) {
       onNotice({ kind: 'other', message: 'Connect a wallet to claim' });
       return;
@@ -253,10 +279,18 @@ export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatc
     let hash: Hex | undefined;
     try {
       if (mountedRef.current) setPhase('preparing');
-      const prepared = await prepareWithOneRebuild(batch, account);
+      const prepared = await prepareWithOneRebuild(step, account);
       if ('kind' in prepared) {
         writeOwnEntry(null);
         onNotice(prepared);
+        return;
+      }
+      // The simulation quotes the same epochs at the same block as the transaction would; if it
+      // disagrees with the preview, the user has not seen what they would sign.
+      if (quoteDiffersFromPlan(prepared.step, prepared.quotes)) {
+        writeOwnEntry(null);
+        onNotice({ kind: 'quote-changed' });
+        await refreshReportingFailure();
         return;
       }
 
@@ -264,8 +298,8 @@ export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatc
       const publicClient = getPublicClient(wagmiConfig, { chainId: MAINNET_CHAIN_ID });
       if (!publicClient) throw new Error('No Ethereum mainnet client is configured');
 
-      // From the cursors this batch was simulated against, before any confirmation can move them.
-      const claimedThrough = getClaimedThrough(prepared.batch);
+      // From the cursors this step was simulated against, before any confirmation can move them.
+      const claimedThrough = getClaimedThrough(prepared.step);
       if (mountedRef.current) setPhase('sending');
       writeOwnEntry({ status: 'sending' });
       hash = await writeContract(wagmiConfig, prepared.request);
@@ -304,6 +338,9 @@ export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatc
       }
       settleClaimed(account, run, claimedThrough);
       onSuccess();
+      // Recalculate from fresh cursors, so the next step reflects this claim and any other. A
+      // closed modal skips it: a reopened one refreshes when it sees this claim settle.
+      if (mountedRef.current) await refreshReportingFailure();
     } catch (error) {
       // Nothing was sent, so nothing can mine: the next Claim may send.
       if (!hash) writeOwnEntry(null);
