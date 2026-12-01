@@ -1,4 +1,4 @@
-import { getBlockNumber, readContract, readContracts } from '@wagmi/core';
+import { getBlock, readContract, readContracts } from '@wagmi/core';
 import type { Abi, Address } from 'viem';
 import { mainnet } from 'viem/chains';
 
@@ -55,7 +55,9 @@ export const UNVERIFIED_MESSAGE = 'Unable to verify availability';
  * result (e.g. a slow poll overwriting the pause the pre-wallet recheck just found).
  */
 export type Observation = { seq: number; blockNumber?: bigint };
-export type ObservedAvailability = ActionAvailability & { observed: Observation };
+export type ObservedAvailability = ActionAvailability & {
+  observed: Observation;
+};
 
 let lastObservationSeq = 0;
 export const nextObservationSeq = () => {
@@ -139,7 +141,11 @@ const dispenserParams = {
  * Treasury is the one the Dispenser points to on chain, not the `TREASURY` constant.
  */
 export const readPauseReadings = async (): Promise<PauseReadings> => {
-  const blockNumber = await getBlockNumber(wagmiConfig, { chainId: MAINNET_CHAIN_ID });
+  // The latest-block request bypasses Viem's block-number cache and pending read deduplication.
+  const { number: blockNumber } = await getBlock(wagmiConfig, {
+    chainId: MAINNET_CHAIN_ID,
+    blockTag: 'latest',
+  });
   const [dispenserPaused, treasury] = await readContracts(wagmiConfig, {
     allowFailure: false,
     blockNumber,

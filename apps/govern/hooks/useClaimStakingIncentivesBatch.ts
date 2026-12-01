@@ -1,3 +1,4 @@
+import { useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Address } from 'viem';
 import { mainnet } from 'viem/chains';
@@ -12,6 +13,8 @@ import {
   checkActionAvailability,
   nextObservationSeq,
 } from 'common-util/functions/dispenser-availability';
+
+import { recordAvailability } from './useStakingClaimAvailability';
 
 type ClaimStakingIncentivesBatchProps = {
   onSuccess: () => void;
@@ -30,6 +33,7 @@ export const useClaimStakingIncentivesBatch = ({
   onUnavailable,
   checkAvailability = checkStakingClaimAvailability,
 }: ClaimStakingIncentivesBatchProps) => {
+  const queryClient = useQueryClient();
   const { writeContract, isPending: isWritePending } = useWriteContract();
   const [isEstimating, setIsEstimating] = useState(false);
   const [isCheckingAvailability, setIsCheckingAvailability] = useState(false);
@@ -43,6 +47,7 @@ export const useClaimStakingIncentivesBatch = ({
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       runRef.current += 1;
@@ -102,13 +107,23 @@ export const useClaimStakingIncentivesBatch = ({
       availability = await checkAvailability();
     } catch (error) {
       console.error('Failed to check staking claim availability', error);
-      availability = { status: 'unverified', reason: UNVERIFIED_MESSAGE, observed: { seq } };
+      availability = {
+        status: 'unverified',
+        reason: UNVERIFIED_MESSAGE,
+        observed: { seq },
+      };
     } finally {
       if (mountedRef.current) setIsCheckingAvailability(false);
     }
     // Closed (or replaced by another claim) while the recheck ran: never open the wallet.
     if (isCancelled()) return;
+    const latest = recordAvailability(queryClient, availability) ?? availability;
+    if (latest.status !== 'available') {
+      onUnavailable(latest);
+      return;
+    }
     if (availability.status !== 'available') {
+      // A newer cached success cannot stand in for a failed final read.
       onUnavailable(availability);
       return;
     }

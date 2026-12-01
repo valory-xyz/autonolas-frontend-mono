@@ -1,5 +1,4 @@
 import { useMemo, useState } from 'react';
-import { useQueryClient } from '@tanstack/react-query';
 import { Button, Collapse, Flex, Modal, Space, Spin, Steps, Table, Tag, Typography } from 'antd';
 
 import { formatWeiNumber, notifyError, notifySuccess } from 'libs/util-functions/src';
@@ -10,7 +9,6 @@ import { useClaimStakingIncentivesBatch } from 'hooks/useClaimStakingIncentivesB
 import {
   AVAILABILITY_POLL_MS,
   type StakingClaimAvailability,
-  recordAvailability,
   useStakingClaimAvailability,
 } from 'hooks/useStakingClaimAvailability';
 
@@ -74,10 +72,11 @@ export const ClaimStakingIncentivesModal = ({ onClose }: ClaimStakingIncentivesM
   const [currentBatch, setCurrentBatch] = useState(0);
   const [claimedBatches, setClaimedBatches] = useState<number[]>([]);
   const { stakingContracts } = useAppSelector((state) => state.govern);
-  const queryClient = useQueryClient();
 
   // Polled while the modal is open, so a pause that lands mid-flow disables the claim.
-  const { availability } = useStakingClaimAvailability({ pollIntervalMs: AVAILABILITY_POLL_MS });
+  const { availability } = useStakingClaimAvailability({
+    pollIntervalMs: AVAILABILITY_POLL_MS,
+  });
 
   const { nomineesToClaimBatches, isLoadingClaimableBatches, clearClaimableBatches } =
     useClaimableNomineesBatches();
@@ -101,8 +100,6 @@ export const ClaimStakingIncentivesModal = ({ onClose }: ClaimStakingIncentivesM
         );
       },
       onUnavailable: (latest) => {
-        // Shown everywhere at once, unless an even newer reading is already recorded.
-        recordAvailability(queryClient, latest);
         notifyError(
           latest.status === 'paused'
             ? `Batch ${currentBatch + 1} was not sent: staking incentive claims are paused`
