@@ -13,11 +13,26 @@ const { Text, Paragraph } = Typography;
 export const notifyRetainNotice = (notice: RetainNotice) => {
   switch (notice.kind) {
     case 'confirmed':
-      notifySuccess(
-        'Retain confirmed',
-        notice.returned === null
-          ? `Transaction ${notice.hash} confirmed.`
-          : `${formatOlas(notice.returned)} returned to staking inflation.`,
+      if (notice.matches) {
+        notifySuccess(
+          'Retain confirmed',
+          `${formatOlas(notice.expected)} returned to staking inflation, as previewed.`,
+        );
+      } else {
+        notifyWarning(
+          'Retain confirmed, but not as previewed',
+          `Transaction ${notice.hash}: returned ${
+            notice.returned === null ? 'an unknown amount' : formatOlas(notice.returned)
+          } (expected ${formatOlas(notice.expected)}); the cursor is at ${
+            notice.cursorAfter ?? 'an unread epoch'
+          } (expected at least ${notice.expectedToEpoch}).`,
+        );
+      }
+      return;
+    case 'reconciled-by-cursor':
+      notifyWarning(
+        'An earlier retain was settled',
+        `Its receipt was not found, but epochs up to ${notice.toEpoch - 1} are now processed. Retain is available again.`,
       );
       return;
     case 'unavailable':
@@ -26,7 +41,7 @@ export const notifyRetainNotice = (notice: RetainNotice) => {
     case 'preview-changed':
       notifyWarning(
         'The retainer changed while preparing',
-        'Nothing was sent. The preview has been refreshed; review it and retain again.',
+        'Nothing was sent. The revised preview is shown; review it and retain again.',
       );
       return;
     case 'already-in-flight':
@@ -74,6 +89,7 @@ export const RetainModal = ({ onClose }: { onClose: () => void }) => {
     canDismissPendingRetain,
     dismissPendingRetain,
     buttonState,
+    revision,
   } = useRetain({ onNotice: notifyRetainNotice, poll: true });
 
   const next = preview?.transactions[0];
@@ -95,6 +111,24 @@ export const RetainModal = ({ onClose }: { onClose: () => void }) => {
               </Button>
             )}
           </Space>
+        )}
+
+        {revision && (
+          <Alert
+            type="warning"
+            showIcon
+            data-testid="retain-revision"
+            message="The preview changed before the wallet opened"
+            description={`Shown: ${
+              revision.before
+                ? `${epochRange(revision.before.fromEpoch, revision.before.toEpoch)}, ${formatOlas(revision.before.expectedReturn)}`
+                : 'nothing'
+            }. Now: ${
+              revision.after
+                ? `${epochRange(revision.after.fromEpoch, revision.after.toEpoch)}, ${formatOlas(revision.after.expectedReturn)}`
+                : 'nothing to retain'
+            }. Nothing was sent; review the revised preview below.`}
+          />
         )}
 
         {availability.status === 'checking' ? (

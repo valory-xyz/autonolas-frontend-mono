@@ -21,17 +21,21 @@ import { type RootState, useAppDispatch, useAppSelector } from 'store/index';
 import { MAINNET_CHAIN_ID } from 'common-util/constants/chains';
 import { wagmiConfig } from 'common-util/config/wagmi';
 import {
-  type ChainClaimQuote,
   type ClaimError,
   getUnclaimedReason,
   isContractRevert,
   prepareClaim,
   toClaimError,
 } from 'common-util/functions/staking-incentives-claim';
-import type {
-  ClaimableBatchesRefresh,
-  ClaimStep,
-  Cursors,
+import {
+  type ClaimDifference,
+  type ClaimableBatchesRefresh,
+  type ClaimStep,
+  type Cursors,
+  type PreparedSummary,
+  claimedThroughOfPrepared,
+  diffClaim,
+  summarizePrepared,
 } from 'common-util/functions/claim-batches';
 
 /** Long enough for a congested mainnet; past it the tx is reported as still pending, not resent. */
@@ -39,29 +43,20 @@ export const RECEIPT_TIMEOUT_MS = 20 * 60 * 1000;
 /** How often an unconfirmed claim's receipt is looked up again while the modal is open. */
 export const PENDING_RECEIPT_POLL_MS = 15 * 1000;
 
-/** Source of each claim's run (see `PendingClaim`). */
+/**
+ * Source of each claim's run (see `PendingClaim`). Seeded from the clock, so a run never repeats
+ * one persisted before a reload.
+ */
 let lastClaimRun = 0;
+const nextClaimRun = () => {
+  lastClaimRun = Math.max(lastClaimRun + 1, Date.now());
+  return lastClaimRun;
+};
 
 const NO_PENDING_CLAIMS: PendingClaim[] = [];
 
 const isSent = (entry: PendingClaim): entry is Extract<PendingClaim, { hash: Hex }> =>
   'hash' in entry;
-
-/**
- * Whether the simulated quote differs from what the plan showed for this step. Entries the plan
- * already marks unverified are not compared: their window was not fully quoted.
- */
-export const quoteDiffersFromPlan = (
-  step: Pick<ClaimStep, 'entries'>,
-  quotes: Pick<ChainClaimQuote, 'chainId' | 'targets' | 'incentives'>[],
-) =>
-  step.entries.some((entry) => {
-    if (entry.isUnverified) return false;
-    const quote = quotes.find((q) => q.chainId === entry.chainId);
-    const index = quote?.targets.findIndex((t) => t.toLowerCase() === entry.target.toLowerCase());
-    if (!quote || index === undefined || index < 0 || !quote.incentives) return false;
-    return quote.incentives[index] !== entry.incentive;
-  });
 
 export const stillPendingMessage = (hash: Hex) =>
   `Transaction ${hash} is still pending. Check your wallet before claiming again.`;
@@ -75,6 +70,20 @@ export type ClaimNotice =
   | { kind: 'already-in-flight'; message: string }
   | { kind: 'refresh-failed'; message: string };
 
+type PreparedRequest = Awaited<ReturnType<typeof prepareClaim>>['request'];
+
+/**
+ * A simulated claim waiting for the user's confirmation. `differences` lists how it differs from
+ * what the user last reviewed: the plan step at first, then the previous preparation if a
+ * confirmation found it changed. Nothing is sent until the user confirms this summary.
+ */
+export type PreparedClaim = {
+  step: ClaimStep;
+  summary: PreparedSummary;
+  differences: ClaimDifference[];
+  reviewedAgainst: 'plan' | 'previous-preparation';
+};
+
 type ClaimStakingIncentivesBatchProps = {
   onSuccess: () => void;
   onNotice: (notice: ClaimNotice) => void;
@@ -86,18 +95,24 @@ type ClaimStakingIncentivesBatchProps = {
   refetchClaimableBatches: () => Promise<ClaimableBatchesRefresh>;
   /** The plan was rebuilt, so the caller shows its first step. */
   onBatchesRebuilt: () => void;
-  /** See `useClaimableNomineesBatches`' `getClaimedThrough`. */
-  getClaimedThrough: (step: ClaimStep) => Cursors;
 };
 
 export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatchProps) => {
-  const { onSuccess, onNotice, getClaimedThrough } = props;
+  const { onSuccess, onNotice } = props;
   const { address: account } = useAccount();
   const dispatch = useAppDispatch();
   const store = useStore<RootState>();
   const [phase, setPhase] = useState<'idle' | 'preparing' | 'sending'>('idle');
   const mountedRef = useRef(true);
   const ownRuns = useRef(new Set<number>());
+  const [prepared, setPreparedState] = useState<PreparedClaim | null>(null);
+  const preparedRef = useRef<{ claim: PreparedClaim; request: PreparedRequest } | null>(null);
+  // Bumped to drop a preparation in flight (closing, discarding, or starting another).
+  const prepareToken = useRef(0);
+  const setPrepared = (next: { claim: PreparedClaim; request: PreparedRequest } | null) => {
+    preparedRef.current = next;
+    if (mountedRef.current) setPreparedState(next?.claim ?? null);
+  };
   // The poll below outlives a render, so it reports through the latest callbacks.
   const latestProps = useRef(props);
   latestProps.current = props;
@@ -122,6 +137,8 @@ export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatc
   useEffect(() => {
     return () => {
       mountedRef.current = false;
+      prepareToken.current += 1;
+      preparedRef.current = null;
     };
   }, []);
 
@@ -212,66 +229,91 @@ export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatc
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [account, pendingClaims]);
 
-  /** The rebuilt steps after a revert from a `concurrent` change; rethrows anything else. */
-  const stepsAfterConcurrentRevert = async (error: unknown, logMessage: string) => {
-    if (!isContractRevert(error)) throw error;
-    console.error(logMessage, error);
-    // The revert is rethrown as is: the refresh error as its `cause` would break viem's decoding.
-    const { steps, change } = await refreshBatches().catch((refreshError: unknown) => {
-      console.error('Failed to refresh the claimable batches after a revert', refreshError);
-      throw error;
+  /** Refuses while a claim is in flight; read from the store so a quick second click is refused. */
+  const refuseInFlight = (forAccount: Address) => {
+    const inFlight = store.getState().govern.pendingClaims[forAccount];
+    if (!inFlight?.length) return false;
+    const sentHash = inFlight.find(isSent)?.hash;
+    const preparing = inFlight.some(({ status }) => status === 'preparing');
+    onNotice({
+      kind: 'already-in-flight',
+      message: sentHash
+        ? stillPendingMessage(sentHash)
+        : preparing
+          ? 'A claim is already being prepared. Finish it in your wallet first.'
+          : 'An earlier claim was sent to your wallet with no transaction recorded. It is settled once the cursors show it mined; dismiss it if your wallet shows nothing.',
     });
-    if (change !== 'concurrent') throw error;
-    return steps;
+    return true;
   };
 
-  /** Simulates `step` with its own live `numClaimedEpochs`. */
-  const prepareStep = async (step: ClaimStep, from: Address) => {
-    const prepared = await prepareClaim(step.batch, from, BigInt(step.numClaimedEpochs));
-    return { ...prepared, step };
-  };
-
-  /** After a revert, a `concurrent` cursor change rebuilds once and retries the first step. */
-  const prepareWithOneRebuild = async (step: ClaimStep, from: Address) => {
+  /**
+   * After a simulation revert: refresh the plan. A concurrent change stops here for review (the
+   * rebuilt plan is shown; nothing is prepared or sent from it automatically). Returns the notice.
+   */
+  const noticeAfterRevert = async (error: unknown): Promise<ClaimNotice> => {
+    if (!isContractRevert(error)) return toClaimError(error);
+    console.error('Claim simulation reverted', error);
     try {
-      return await prepareStep(step, from);
-    } catch (error) {
-      const [rebuiltStep] = await stepsAfterConcurrentRevert(error, 'Claim simulation reverted');
-      if (!rebuiltStep) return { kind: 'nothing-to-claim' } as const;
-
-      try {
-        return await prepareStep(rebuiltStep, from);
-      } catch (retryError) {
-        const remaining = await stepsAfterConcurrentRevert(
-          retryError,
-          'Claim simulation reverted after the rebuild',
-        );
-        return remaining.length === 0
-          ? ({ kind: 'nothing-to-claim' } as const)
-          : ({ kind: 'claims-changed' } as const);
+      const { steps, change } = await refreshBatches();
+      if (change === 'concurrent') {
+        return steps.length === 0 ? { kind: 'nothing-to-claim' } : { kind: 'claims-changed' };
       }
+    } catch (refreshError) {
+      // The revert is reported as is: the refresh error would hide what failed.
+      console.error('Failed to refresh the claimable batches after a revert', refreshError);
     }
+    return toClaimError(error);
   };
 
-  const claimIncentivesForBatch = async (step: ClaimStep) => {
+  /**
+   * Simulates `step` and shows what it would do (targets, epochs, incentives, returns, withheld
+   * credit, ETH value, gas) for confirmation. Never opens the wallet.
+   */
+  const prepareClaimForStep = async (step: ClaimStep) => {
     if (!account) {
       onNotice({ kind: 'other', message: 'Connect a wallet to claim' });
       return;
     }
-    // Read from the store, not the render, so a second click before the re-render is refused.
-    const inFlight = store.getState().govern.pendingClaims[account];
-    if (inFlight?.length) {
-      const sentHash = inFlight.find(isSent)?.hash;
-      onNotice({
-        kind: 'already-in-flight',
-        message: sentHash
-          ? stillPendingMessage(sentHash)
-          : 'A claim is already being prepared. Finish it in your wallet first.',
+    if (refuseInFlight(account)) return;
+    prepareToken.current += 1;
+    const token = prepareToken.current;
+    setPrepared(null);
+    if (mountedRef.current) setPhase('preparing');
+    try {
+      const result = await prepareClaim(step.batch, account, BigInt(step.numClaimedEpochs));
+      if (token !== prepareToken.current) return;
+      const summary = summarizePrepared(result);
+      setPrepared({
+        claim: { step, summary, differences: diffClaim(step, summary), reviewedAgainst: 'plan' },
+        request: result.request,
       });
-      return;
+    } catch (error) {
+      if (token !== prepareToken.current) return;
+      onNotice(await noticeAfterRevert(error));
+    } finally {
+      if (token === prepareToken.current && mountedRef.current) setPhase('idle');
     }
-    lastClaimRun += 1;
-    const run = lastClaimRun;
+  };
+
+  /** Drops the prepared claim (e.g. the user closed or went back), so nothing can send it. */
+  const discardPreparedClaim = () => {
+    prepareToken.current += 1;
+    setPrepared(null);
+    if (mountedRef.current) setPhase('idle');
+  };
+
+  /**
+   * Sends the claim the user confirmed. It is simulated again right before the wallet opens; if
+   * that differs from the confirmed summary in any reviewed field (or needs more ETH), nothing is
+   * sent and the new summary is shown for a renewed confirmation.
+   */
+  const confirmPreparedClaim = async () => {
+    const confirmed = preparedRef.current;
+    if (!account || !confirmed) return;
+    if (refuseInFlight(account)) return;
+    prepareToken.current += 1;
+    const token = prepareToken.current;
+    const run = nextClaimRun();
     ownRuns.current.add(run);
     const writeOwnEntry = (next: PendingClaimStatus | null) => setPending(account, run, next);
     writeOwnEntry({ status: 'preparing' });
@@ -279,18 +321,26 @@ export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatc
     let hash: Hex | undefined;
     try {
       if (mountedRef.current) setPhase('preparing');
-      const prepared = await prepareWithOneRebuild(step, account);
-      if ('kind' in prepared) {
+      const { summary } = confirmed.claim;
+      const fresh = await prepareClaim(summary.batch, account, BigInt(summary.numClaimedEpochs));
+      if (token !== prepareToken.current) {
         writeOwnEntry(null);
-        onNotice(prepared);
         return;
       }
-      // The simulation quotes the same epochs at the same block as the transaction would; if it
-      // disagrees with the preview, the user has not seen what they would sign.
-      if (quoteDiffersFromPlan(prepared.step, prepared.quotes)) {
+      const freshSummary = summarizePrepared(fresh);
+      const differences = diffClaim(summary, freshSummary);
+      if (differences.length > 0) {
         writeOwnEntry(null);
-        onNotice({ kind: 'quote-changed' });
-        await refreshReportingFailure();
+        setPrepared({
+          claim: {
+            step: confirmed.claim.step,
+            summary: freshSummary,
+            differences,
+            reviewedAgainst: 'previous-preparation',
+          },
+          request: fresh.request,
+        });
+        onNotice({ kind: 'confirmation-required' });
         return;
       }
 
@@ -298,11 +348,12 @@ export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatc
       const publicClient = getPublicClient(wagmiConfig, { chainId: MAINNET_CHAIN_ID });
       if (!publicClient) throw new Error('No Ethereum mainnet client is configured');
 
-      // From the cursors this step was simulated against, before any confirmation can move them.
-      const claimedThrough = getClaimedThrough(prepared.step);
+      // The end of each prepared window: where this claim, once mined, leaves each cursor.
+      const claimedThrough = claimedThroughOfPrepared(freshSummary);
+      setPrepared(null);
       if (mountedRef.current) setPhase('sending');
-      writeOwnEntry({ status: 'sending' });
-      hash = await writeContract(wagmiConfig, prepared.request);
+      writeOwnEntry({ status: 'sending', claimedThrough });
+      hash = await writeContract(wagmiConfig, fresh.request);
       writeOwnEntry({ status: 'waiting', hash, claimedThrough });
 
       let replacedReason: ReplacementReason | undefined;
@@ -342,10 +393,16 @@ export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatc
       // closed modal skips it: a reopened one refreshes when it sees this claim settle.
       if (mountedRef.current) await refreshReportingFailure();
     } catch (error) {
+      if (hash) {
+        console.error(`Failed to claim staking incentives (tx ${hash})`, error);
+        onNotice(toClaimError(error));
+        return;
+      }
       // Nothing was sent, so nothing can mine: the next Claim may send.
-      if (!hash) writeOwnEntry(null);
-      console.error(`Failed to claim staking incentives${hash ? ` (tx ${hash})` : ''}`, error);
-      onNotice(toClaimError(error));
+      writeOwnEntry(null);
+      setPrepared(null);
+      console.error('Failed to claim staking incentives', error);
+      onNotice(await noticeAfterRevert(error));
     } finally {
       if (mountedRef.current) setPhase('idle');
     }
@@ -370,7 +427,10 @@ export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatc
     phase === 'preparing' ? 'preparing' : isPending ? 'pending' : 'idle';
 
   return {
-    claimIncentivesForBatch,
+    prepareClaimForStep,
+    confirmPreparedClaim,
+    discardPreparedClaim,
+    prepared,
     dismissPendingClaim,
     claimButtonState,
     pendingHash,

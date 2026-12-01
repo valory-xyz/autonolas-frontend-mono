@@ -1,11 +1,13 @@
-import { Alert, Collapse, Descriptions, Flex, Space, Table, Tag, Typography } from 'antd';
+import { Alert, Button, Collapse, Descriptions, Flex, Space, Table, Tag, Typography } from 'antd';
 import type { Hex } from 'viem';
 import { formatEther } from 'viem';
 
 import { formatWeiNumber } from 'libs/util-functions/src';
 import type { StakingContract } from 'types';
 
+import type { ClaimDifference, PreparedSummary } from 'common-util/functions/claim-batches';
 import type { ClaimPlan, PlanStep, TargetPlan } from 'common-util/functions/historical-claim-plan';
+import type { PreparedClaim } from 'hooks/useClaimStakingIncentivesBatch';
 import { isOrbitChainId } from 'common-util/functions/arbitrum-bridge';
 
 const { Text } = Typography;
@@ -100,7 +102,9 @@ export const PlanSummary = ({ plan }: { plan: ClaimPlan }) => {
           {!plan.isComplete && <Tag style={{ marginLeft: 8 }}>Unverified</Tag>}
         </Descriptions.Item>
         <Descriptions.Item label="Returned to staking inflation">
-          {formatOlas(plan.returnAmount)}
+          {formatOlas(plan.returnAmount + plan.withheldReturn)}
+          {plan.withheldReturn > BigInt(0) &&
+            ` (incl. ${formatOlas(plan.withheldReturn)} of withheld credit)`}
         </Descriptions.Item>
         <Descriptions.Item label="Transactions required">
           {`${plan.steps.length} (each processes up to ${plural(
@@ -110,16 +114,16 @@ export const PlanSummary = ({ plan }: { plan: ClaimPlan }) => {
         </Descriptions.Item>
         <Descriptions.Item label="Fees">
           {bridgeSteps > 0
-            ? `${plural(bridgeSteps, 'transaction')} bridge to an Orbit chain and need ETH for the L2 message. Each fee, and the gas, is quoted when that transaction is simulated, right before you sign it.`
-            : 'Gas only; it is estimated when each transaction is simulated, right before you sign it.'}
+            ? `${plural(bridgeSteps, 'transaction')} bridge to an Orbit chain and need ETH for the L2 message. Each transaction's ETH and gas are shown for confirmation after it is simulated, before the wallet opens.`
+            : "Gas only; each transaction's gas estimate is shown for confirmation after it is simulated, before the wallet opens."}
         </Descriptions.Item>
       </Descriptions>
       {!plan.isComplete && (
         <Alert
           type="warning"
           showIcon
-          message="Part of this plan is unverified"
-          description="Some epochs could not be quoted. Their amounts are not included, and the simulation before each transaction shows what it really does."
+          message="Some staking contracts could not be fully quoted"
+          description="They are listed under “Not in the plan” with the reason, and nothing is sent for them. Refresh to quote them again."
           data-testid="plan-unverified"
         />
       )}
@@ -262,3 +266,139 @@ export const NextStep = ({
     />
   </Flex>
 );
+
+const formatEth = (wei: bigint) => `${formatEther(wei)} ETH`;
+
+const epochLabel = ([from, to]: [number, number]) =>
+  to - from <= 1 ? `epoch ${from}` : `epochs ${from}–${to - 1}`;
+
+/** One reviewed field that the prepared claim changes, in words. */
+export const describeDifference = (d: ClaimDifference, contracts: StakingContract[]) => {
+  const nameOfKey = (key: string) => {
+    const [chainId, target] = key.split(':');
+    return `${nameOf(target as Hex, contracts).name} (chain ${chainId})`;
+  };
+  switch (d.kind) {
+    case 'targets':
+      return 'The staking contracts in this transaction changed.';
+    case 'numClaimedEpochs':
+      return `Epochs per contract: ${d.before} → ${d.after}.`;
+    case 'epochs':
+      return `${nameOfKey(d.key)}: ${epochLabel(d.before)} → ${epochLabel(d.after)}.`;
+    case 'incentive':
+      return `${nameOfKey(d.key)} incentive: ${formatOlas(d.before)} → ${formatOlas(d.after)}.`;
+    case 'returnAmount':
+      return `${nameOfKey(d.key)} return: ${formatOlas(d.before)} → ${formatOlas(d.after)}.`;
+    case 'withheldReturn':
+      return `Withheld credit returned on chain ${d.chainId}: ${formatOlas(d.before)} → ${formatOlas(d.after)}.`;
+    case 'value':
+      return `ETH attached: ${formatEth(d.before)} → ${formatEth(d.after)}.`;
+    default: {
+      const unhandled: never = d;
+      return JSON.stringify(unhandled);
+    }
+  }
+};
+
+/**
+ * The simulated transaction, as it will be signed: what each contract gets and returns, the
+ * withheld credit returned, the ETH attached and the gas estimate. Shown before the wallet opens.
+ */
+export const PreparedClaimPanel = ({
+  prepared,
+  contracts,
+  isBusy,
+  onConfirm,
+  onBack,
+}: {
+  prepared: PreparedClaim;
+  contracts: StakingContract[];
+  isBusy: boolean;
+  onConfirm: () => void;
+  onBack: () => void;
+}) => {
+  const { summary, differences, reviewedAgainst } = prepared;
+  const totalReturn =
+    summary.entries.reduce((s, e) => s + e.returnAmount, BigInt(0)) +
+    summary.withheldReturns.reduce((s, w) => s + w.amount, BigInt(0));
+  return (
+    <Flex vertical gap={12} data-testid="prepared-claim">
+      <Text strong>Review the prepared transaction</Text>
+      {differences.length > 0 && (
+        <Alert
+          type="warning"
+          showIcon
+          data-testid="prepared-differences"
+          message={
+            reviewedAgainst === 'plan'
+              ? 'This transaction differs from the plan you reviewed'
+              : 'This transaction changed since you confirmed it'
+          }
+          description={
+            <ul style={{ margin: 0, paddingLeft: 16 }}>
+              {differences.map((d, i) => (
+                <li key={i}>{describeDifference(d, contracts)}</li>
+              ))}
+            </ul>
+          }
+        />
+      )}
+      <Table
+        size="small"
+        pagination={false}
+        rowKey={(e) => `${e.chainId}:${e.target}`}
+        dataSource={summary.entries}
+        columns={[
+          {
+            title: 'Staking contract',
+            key: 'target',
+            render: (_: unknown, e: PreparedSummary['entries'][number]) => (
+              <TargetName target={e.target} removedEpoch={0} contracts={contracts} />
+            ),
+          },
+          { title: 'Chain', dataIndex: 'chainId', width: 80 },
+          {
+            title: 'Epochs',
+            key: 'epochs',
+            width: 110,
+            render: (_: unknown, e: PreparedSummary['entries'][number]) =>
+              epochLabel([e.fromEpoch, e.toEpoch]),
+          },
+          {
+            title: 'Effect',
+            key: 'effect',
+            render: (_: unknown, e: PreparedSummary['entries'][number]) =>
+              `${formatOlas(e.incentive)} paid, ${formatOlas(e.returnAmount)} returned`,
+          },
+        ]}
+      />
+      <Descriptions size="small" column={1} bordered>
+        <Descriptions.Item label="Returned to staking inflation">
+          {formatOlas(totalReturn)}
+          {summary.withheldReturns.length > 0 &&
+            ` (incl. withheld credit: ${summary.withheldReturns
+              .map((w) => `${formatOlas(w.amount)} on chain ${w.chainId}`)
+              .join(', ')})`}
+        </Descriptions.Item>
+        <Descriptions.Item label="ETH attached">{formatEth(summary.value)}</Descriptions.Item>
+        <Descriptions.Item label="Gas estimate">
+          {`${summary.gas.toString()} gas`}
+          {summary.maxGasCost === null
+            ? ' (fee could not be estimated)'
+            : `, up to ${formatEth(summary.maxGasCost)}`}
+        </Descriptions.Item>
+      </Descriptions>
+      <Space size={8} wrap>
+        <Button type="primary" size="large" loading={isBusy} onClick={onConfirm}>
+          {differences.length > 0 ? 'Confirm the changed transaction' : 'Confirm and open wallet'}
+        </Button>
+        <Button size="large" disabled={isBusy} onClick={onBack}>
+          Back to the plan
+        </Button>
+      </Space>
+      <Text type="secondary">
+        Confirming simulates it once more; if anything above changes, you are asked again.
+      </Text>
+    </Flex>
+  );
+};

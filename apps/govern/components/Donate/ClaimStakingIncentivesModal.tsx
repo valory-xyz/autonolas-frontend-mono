@@ -13,7 +13,7 @@ import {
 import type { ClaimPlan } from 'common-util/functions/historical-claim-plan';
 import type { StakingContract } from 'types';
 
-import { NextStep, PlanSummary, TargetsTable } from './ClaimPlanPreview';
+import { NextStep, PlanSummary, PreparedClaimPanel, TargetsTable } from './ClaimPlanPreview';
 import { StakingIncentivesModalContainer } from './styles';
 
 const { Text } = Typography;
@@ -38,6 +38,12 @@ const notifyClaimNotice = (notice: ClaimNotice, batchNumber: number) => {
       return;
     case 'nothing-to-claim':
       notifyWarning('These incentives were already claimed. Nothing is left to claim.');
+      return;
+    case 'confirmation-required':
+      notifyWarning(
+        'The transaction changed before the wallet opened',
+        'Nothing was sent. Review the changes and confirm again.',
+      );
       return;
     case 'quote-changed':
       notifyWarning(
@@ -92,7 +98,6 @@ export const ClaimStakingIncentivesModal = ({ onClose }: ClaimStakingIncentivesM
     plan,
     nomineesToClaimBatches: steps,
     claimableBatchesError,
-    getClaimedThrough,
     isLoadingClaimableBatches,
     clearClaimableBatches,
     refetchClaimableBatches,
@@ -101,7 +106,10 @@ export const ClaimStakingIncentivesModal = ({ onClose }: ClaimStakingIncentivesM
   const confirmedCount = useRef(0);
 
   const {
-    claimIncentivesForBatch,
+    prepareClaimForStep,
+    confirmPreparedClaim,
+    discardPreparedClaim,
+    prepared,
     dismissPendingClaim,
     claimButtonState,
     pendingHash,
@@ -134,10 +142,11 @@ export const ClaimStakingIncentivesModal = ({ onClose }: ClaimStakingIncentivesM
     refetchClaimableBatches,
     // The plan always starts at its next transaction, so a rebuild needs no reset here.
     onBatchesRebuilt: () => undefined,
-    getClaimedThrough,
   });
 
   const handleClose = () => {
+    // A prepared claim is dropped with the modal, so it can never be sent unseen.
+    discardPreparedClaim();
     // Cleared on close, so a reopened modal reads fresh cursors and quotes.
     clearClaimableBatches();
     onClose();
@@ -169,13 +178,21 @@ export const ClaimStakingIncentivesModal = ({ onClose }: ClaimStakingIncentivesM
         </StakingIncentivesModalContainer>
       ) : isLoadingClaimableBatches || !plan ? (
         <EmptyModalContent isLoadingClaimableBatches />
+      ) : prepared ? (
+        <PreparedClaimPanel
+          prepared={prepared}
+          contracts={stakingContracts}
+          isBusy={claimButtonState !== 'idle'}
+          onConfirm={confirmPreparedClaim}
+          onBack={discardPreparedClaim}
+        />
       ) : (
         <PlanContent
           plan={plan}
           nextStep={nextStep}
           contracts={stakingContracts}
           claimButtonState={claimButtonState}
-          handleClaim={() => nextStep && claimIncentivesForBatch(nextStep)}
+          handleClaim={() => nextStep && prepareClaimForStep(nextStep)}
         />
       )}
     </Modal>
@@ -226,7 +243,7 @@ const PlanContent = ({
         >
           {claimButtonState === 'preparing'
             ? 'Simulating the transaction...'
-            : 'Simulate and claim next transaction'}
+            : 'Simulate the next transaction'}
         </Button>
       </>
     ) : (

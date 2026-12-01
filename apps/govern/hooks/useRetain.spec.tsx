@@ -10,7 +10,7 @@ import {
   WaitForTransactionReceiptTimeoutError,
 } from 'viem';
 
-import { governReducer } from 'store/govern';
+import { governReducer, setPendingRetain } from 'store/govern';
 import type { RetainEpoch, RetainState } from 'common-util/functions/retain';
 
 import { RETAIN_RECEIPT_POLL_MS, useRetain } from './useRetain';
@@ -144,21 +144,57 @@ describe('useRetain availability', () => {
 });
 
 describe('useRetain flow', () => {
-  it('re-reads, simulates, sends once, and reports the Retained amount', async () => {
+  it('simulates, re-reads, sends once, and reconciles the receipt with the preview', async () => {
     const { result, onNotice } = await setup();
+    // The re-read right before dispatch, then the refresh after the receipt (cursor moved on).
+    mockReadRetainState
+      .mockResolvedValueOnce(state())
+      .mockResolvedValueOnce(state({ cursor: 52, epochs: [epoch(52)] }));
 
     await act(() => result.current.retain());
 
-    // Initial read plus the re-read right before the wallet, plus the refresh after confirmation.
     expect(mockReadRetainState).toHaveBeenCalledTimes(3);
     expect(mockPrepareRetain).toHaveBeenCalledWith(ACCOUNT);
+    expect(mockPrepareRetain.mock.invocationCallOrder[0]).toBeLessThan(
+      mockReadRetainState.mock.invocationCallOrder[1],
+    );
     expect(mockWriteContract).toHaveBeenCalledTimes(1);
     expect(onNotice).toHaveBeenCalledWith({
       kind: 'confirmed',
       hash: HASH,
       returned: BigInt(25) * E,
+      expected: BigInt(25) * E,
+      expectedToEpoch: 52,
+      cursorAfter: 52,
+      matches: true,
     });
     expect(pending()).toBeUndefined();
+  });
+
+  // Regression (review B6): the receipt is reconciled, not just reported.
+  it('flags a receipt whose Retained amount differs from the confirmed preview', async () => {
+    const { result, onNotice } = await setup();
+    mockGetRetainedAmount.mockReturnValue(BigInt(1));
+    mockReadRetainState
+      .mockResolvedValueOnce(state())
+      .mockResolvedValueOnce(state({ cursor: 52, epochs: [epoch(52)] }));
+
+    await act(() => result.current.retain());
+
+    expect(onNotice).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: 'confirmed', returned: BigInt(1), matches: false }),
+    );
+  });
+
+  it('flags a receipt after which the cursor did not reach the confirmed window end', async () => {
+    const { result, onNotice } = await setup();
+
+    await act(() => result.current.retain());
+
+    // The refresh still reads cursor 51.
+    expect(onNotice).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: 'confirmed', cursorAfter: 51, matches: false }),
+    );
   });
 
   it('does not open the wallet when the re-read finds nothing left (a concurrent retain)', async () => {
@@ -167,7 +203,6 @@ describe('useRetain flow', () => {
 
     await act(() => result.current.retain());
 
-    expect(mockPrepareRetain).not.toHaveBeenCalled();
     expect(mockWriteContract).not.toHaveBeenCalled();
     expect(onNotice).toHaveBeenCalledWith({
       kind: 'unavailable',
@@ -197,8 +232,28 @@ describe('useRetain flow', () => {
     await act(() => result.current.retain());
 
     expect(mockWriteContract).not.toHaveBeenCalled();
-    expect(onNotice).toHaveBeenCalledWith({ kind: 'preview-changed' });
+    const before = { fromEpoch: 51, toEpoch: 52, expectedReturn: BigInt(25) * E };
+    const after = { fromEpoch: 52, toEpoch: 53, expectedReturn: BigInt(25) * E };
+    expect(onNotice).toHaveBeenCalledWith({ kind: 'preview-changed', before, after });
+    // The revised preview is shown, with what changed, until the user retains again.
     await waitFor(() => expect(result.current.preview?.fromEpoch).toBe(52));
+    expect(result.current.revision).toEqual({ before, after });
+  });
+
+  // Regression (review B6): a changed expected return alone also stops dispatch.
+  it('does not open the wallet when only the expected return changed', async () => {
+    const { result, onNotice } = await setup();
+    mockReadRetainState.mockResolvedValue(state({ epochs: [epoch(51, E / BigInt(2)), epoch(52)] }));
+
+    await act(() => result.current.retain());
+
+    expect(mockWriteContract).not.toHaveBeenCalled();
+    expect(onNotice).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: 'preview-changed',
+        after: { fromEpoch: 51, toEpoch: 52, expectedReturn: BigInt(50) * E },
+      }),
+    );
   });
 
   it('does not open the wallet when the simulation reverts', async () => {
@@ -224,7 +279,7 @@ describe('useRetain flow', () => {
     await act(async () => {
       retaining = first.result.current.retain();
     });
-    await waitFor(() => expect(pending()).toEqual({ status: 'waiting', hash: HASH }));
+    await waitFor(() => expect(pending()).toMatchObject({ status: 'waiting', hash: HASH }));
     first.unmount();
 
     const reopened = await setup();
@@ -255,18 +310,23 @@ describe('useRetain flow', () => {
     expect(onNotice).toHaveBeenCalledWith({ kind: 'still-pending', hash: HASH });
     expect(result.current.canDismissPendingRetain).toBe(true);
     await waitFor(() => expect(mockGetReceipt).toHaveBeenCalledTimes(1));
-    expect(pending()).toEqual({ status: 'unconfirmed', hash: HASH });
+    expect(pending()).toMatchObject({ status: 'unconfirmed', hash: HASH });
 
     await act(async () => {
       jest.advanceTimersByTime(RETAIN_RECEIPT_POLL_MS);
     });
 
+    // The late receipt is reconciled against what was confirmed before the reload or timeout.
     await waitFor(() =>
-      expect(onNotice).toHaveBeenCalledWith({
-        kind: 'confirmed',
-        hash: HASH,
-        returned: BigInt(25) * E,
-      }),
+      expect(onNotice).toHaveBeenCalledWith(
+        expect.objectContaining({
+          kind: 'confirmed',
+          hash: HASH,
+          returned: BigInt(25) * E,
+          expected: BigInt(25) * E,
+          expectedToEpoch: 52,
+        }),
+      ),
     );
     expect(pending()).toBeUndefined();
     expect(mockWriteContract).toHaveBeenCalledTimes(1);
@@ -297,8 +357,53 @@ describe('useRetain flow', () => {
     mockWaitForReceipt.mockRejectedValue(new Error('dropped'));
     const { result } = await setup();
     await act(() => result.current.retain());
-    expect(pending()).toEqual({ status: 'unconfirmed', hash: HASH });
+    expect(pending()).toMatchObject({ status: 'unconfirmed', hash: HASH });
 
+    act(() => result.current.dismissPendingRetain());
+    expect(pending()).toBeUndefined();
+  });
+});
+describe('useRetain across reloads (review B7)', () => {
+  const EXPECTED = { fromEpoch: 51, toEpoch: 52, expectedReturn: (BigInt(25) * E).toString() };
+
+  it('refuses a retain while a persisted one is unresolved, then reconciles its receipt', async () => {
+    // As rehydrated after a reload: the wait was lost, so the entry is unconfirmed.
+    store.dispatch(
+      setPendingRetain({
+        account: ACCOUNT,
+        pending: { status: 'unconfirmed', hash: HASH, expected: EXPECTED },
+      }),
+    );
+    const { result, onNotice } = await setup();
+
+    await act(() => result.current.retain());
+    expect(onNotice).toHaveBeenCalledWith({ kind: 'already-in-flight', hash: HASH });
+    expect(mockWriteContract).not.toHaveBeenCalled();
+  });
+
+  it('settles a persisted send with no hash once the cursor passed its window', async () => {
+    store.dispatch(
+      setPendingRetain({ account: ACCOUNT, pending: { status: 'sending', expected: EXPECTED } }),
+    );
+    mockReadRetainState.mockResolvedValue(state({ cursor: 52, epochs: [epoch(52)] }));
+    const { result, onNotice } = await setup();
+
+    await waitFor(() =>
+      expect(onNotice).toHaveBeenCalledWith({ kind: 'reconciled-by-cursor', toEpoch: 52 }),
+    );
+    expect(pending()).toBeUndefined();
+    await act(() => result.current.retain());
+    expect(mockWriteContract).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a persisted send blocking, but dismissable, while its window is not processed', async () => {
+    store.dispatch(
+      setPendingRetain({ account: ACCOUNT, pending: { status: 'sending', expected: EXPECTED } }),
+    );
+    const { result } = await setup();
+
+    expect(pending()).toMatchObject({ status: 'sending' });
+    expect(result.current.canDismissPendingRetain).toBe(true);
     act(() => result.current.dismissPendingRetain());
     expect(pending()).toBeUndefined();
   });

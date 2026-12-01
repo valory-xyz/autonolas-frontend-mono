@@ -19,8 +19,6 @@ import { DISPENSER_ADDRESS, VOTE_WEIGHTING_ADDRESS } from 'common-util/constants
 import { MAINNET_CHAIN_ID } from 'common-util/constants/chains';
 import { wagmiConfig } from 'common-util/config/wagmi';
 
-import { MAX_QUOTED_EPOCHS } from './historical-claim-reads';
-
 /**
  * `Dispenser.retain()` (new Dispenser, verified source) returns the retainer's share of staking
  * inflation for the epochs `[cursor, min(cursor + maxNumClaimingEpochs, epochCounter))`, where
@@ -69,7 +67,7 @@ export type RetainState = {
   retainer: Hex;
   /** `Tokenomics.dispenser()`: only that Dispenser's refunds are accepted. */
   tokenomicsDispenser: Address;
-  /** Epochs from the cursor, quoted up to `MAX_QUOTED_EPOCHS`. */
+  /** Every unprocessed epoch, from the cursor to the current epoch (exclusive). */
   epochs: RetainEpoch[];
 };
 
@@ -208,10 +206,7 @@ export const readRetainState = async (account: Address): Promise<RetainState> =>
   };
   if (cursor === 0 || cursor >= counter) return { ...base, epochs: [] };
 
-  const epochNumbers = Array.from(
-    { length: Math.min(counter - cursor, MAX_QUOTED_EPOCHS) },
-    (_, i) => cursor + i,
-  );
+  const epochNumbers = Array.from({ length: counter - cursor }, (_, i) => cursor + i);
   const epochReads = await readContracts(wagmiConfig, {
     allowFailure: false,
     contracts: epochNumbers.flatMap((epoch) => [

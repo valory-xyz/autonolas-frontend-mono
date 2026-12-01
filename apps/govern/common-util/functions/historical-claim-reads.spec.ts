@@ -1,10 +1,22 @@
-import { type Address, type Hex, decodeFunctionData, encodeFunctionResult, zeroHash } from 'viem';
+import {
+  type Address,
+  type Hex,
+  decodeFunctionData,
+  encodeAbiParameters,
+  encodeFunctionResult,
+  keccak256,
+  zeroHash,
+} from 'viem';
 
 import { DISPENSER } from 'libs/util-contracts/src/lib/abiAndAddresses';
 
+import { getNomineeHash } from 'common-util/functions/nominee-hash';
+
 import {
-  MAX_QUOTED_EPOCHS,
+  CURSOR_MAPPING_SLOT,
+  QUOTE_CHUNK_EPOCHS,
   boundOf,
+  cursorSlotOf,
   effectsFromPrefixes,
   isClaimable,
   readClaimCandidates,
@@ -40,41 +52,70 @@ const candidate = (overrides: Partial<ClaimCandidate> = {}): ClaimCandidate => (
   ...overrides,
 });
 
-/** A Dispenser that answers calculateStakingIncentives(n) from per-epoch [incentive, return]. */
+type Override = { stateDiff: { slot: Hex; value: Hex }[] }[] | undefined;
+
+/**
+ * A Dispenser that answers the cursor read and calculateStakingIncentives(n) from per-epoch
+ * [incentive, return], starting at the stored cursor or, when the call overrides the cursor
+ * slot (and `ignoreOverride` is not set), at the overridden epoch.
+ */
 const dispenserFor = (
   cursor: number,
   perEpoch: [bigint, bigint][],
-  options: { revertFrom?: number; zeroWeight?: number[]; checkpointFails?: boolean } = {},
+  options: {
+    revertAt?: number;
+    zeroWeight?: number[];
+    checkpointFails?: boolean;
+    ignoreOverride?: boolean;
+  } = {},
 ) => {
   mockSimulateContract.mockImplementation(
-    async (_config: unknown, { args: [calls] }: { args: [{ callData: Hex }[]] }) => ({
-      result: calls.map((call, i) => {
-        if (i === 0) return { success: !options.checkpointFails, returnData: '0x' };
-        const { args } = decodeFunctionData({ abi: DISPENSER.abi, data: call.callData });
-        const n = Number((args as readonly bigint[])[0]);
-        if (options.revertFrom !== undefined && n >= options.revertFrom) {
-          return { success: false, returnData: '0x' };
-        }
-        const slice = perEpoch.slice(0, n);
-        const zeroWeight = Array.from({ length: n }, (_, j) =>
-          options.zeroWeight?.includes(cursor + j) ? BigInt(cursor + j) : BigInt(0),
-        );
-        return {
-          success: true,
-          returnData: encodeFunctionResult({
-            abi: DISPENSER.abi,
-            functionName: 'calculateStakingIncentives',
-            result: [
-              slice.reduce((s, [inc]) => s + inc, BigInt(0)),
-              slice.reduce((s, [, ret]) => s + ret, BigInt(0)),
-              BigInt(cursor + n),
-              zeroHash,
-              zeroWeight,
-            ],
-          }),
-        };
-      }),
-    }),
+    async (
+      _config: unknown,
+      { args: [calls], stateOverride }: { args: [{ callData: Hex }[]]; stateOverride: Override },
+    ) => {
+      const overridden = stateOverride?.[0]?.stateDiff?.[0]?.value;
+      const start =
+        overridden !== undefined && !options.ignoreOverride ? Number(BigInt(overridden)) : cursor;
+      return {
+        result: calls.map((call, i) => {
+          if (i === 0) {
+            return {
+              success: true,
+              returnData: encodeFunctionResult({
+                abi: DISPENSER.abi,
+                functionName: 'mapLastClaimedStakingEpochs',
+                result: BigInt(start),
+              }),
+            };
+          }
+          if (i === 1) return { success: !options.checkpointFails, returnData: '0x' };
+          const { args } = decodeFunctionData({ abi: DISPENSER.abi, data: call.callData });
+          const n = Number((args as readonly bigint[])[0]);
+          if (options.revertAt !== undefined && start + n > options.revertAt) {
+            return { success: false, returnData: '0x' };
+          }
+          const slice = perEpoch.slice(start - cursor, start - cursor + n);
+          const zeroWeight = Array.from({ length: n }, (_, j) =>
+            options.zeroWeight?.includes(start + j) ? BigInt(start + j) : BigInt(0),
+          );
+          return {
+            success: true,
+            returnData: encodeFunctionResult({
+              abi: DISPENSER.abi,
+              functionName: 'calculateStakingIncentives',
+              result: [
+                slice.reduce((sum, [inc]) => sum + inc, BigInt(0)),
+                slice.reduce((sum, [, ret]) => sum + ret, BigInt(0)),
+                BigInt(start + n),
+                zeroHash,
+                zeroWeight,
+              ],
+            }),
+          };
+        }),
+      };
+    },
   );
 };
 
@@ -155,7 +196,9 @@ describe('readTargetHistories', () => {
       [BigInt(0), BigInt(0)],
       [BigInt(5) * E, E],
     ]);
-    const [history] = await readTargetHistories([candidate()], 43, ACCOUNT);
+    const {
+      histories: [history],
+    } = await readTargetHistories([candidate()], 43, ACCOUNT);
 
     expect(history).toMatchObject({ target: T1, cursor: 40, bound: 43 });
     expect(history.incompleteReason).toBeUndefined();
@@ -164,9 +207,9 @@ describe('readTargetHistories', () => {
       [41, BigInt(0), BigInt(0)],
       [42, BigInt(5) * E, E],
     ]);
-    // One simulated call: checkpoint, then calculateStakingIncentives(1..3).
+    // One simulated call: cursor read, checkpoint, then calculateStakingIncentives(1..3).
     const [, { args }] = mockSimulateContract.mock.calls[0];
-    expect(args[0]).toHaveLength(4);
+    expect(args[0]).toHaveLength(5);
   });
 
   it('stops a removed nominee at its removal epoch', async () => {
@@ -174,7 +217,9 @@ describe('readTargetHistories', () => {
       [BigInt(0), BigInt(0)],
       [BigInt(4), BigInt(0)],
     ]);
-    const [history] = await readTargetHistories(
+    const {
+      histories: [history],
+    } = await readTargetHistories(
       [candidate({ cursor: 38, removedEpoch: 40, isRemoved: true })],
       53,
       ACCOUNT,
@@ -193,49 +238,108 @@ describe('readTargetHistories', () => {
         [BigInt(3), BigInt(0)],
       ],
       {
-        revertFrom: 3,
+        revertAt: 42,
       },
     );
-    const [history] = await readTargetHistories([candidate()], 43, ACCOUNT);
+    const {
+      histories: [history],
+    } = await readTargetHistories([candidate()], 43, ACCOUNT);
     expect(history.epochs).toHaveLength(2);
-    expect(history.incompleteReason).toMatch(/reverted after 2 of 3/);
+    expect(history.incompleteReason).toMatch(/reverted at epoch 42\. Quoted 2 of 3/);
   });
 
   it('returns an unverified empty history when the checkpoint reverts', async () => {
     dispenserFor(40, [[BigInt(1), BigInt(0)]], { checkpointFails: true });
-    const [history] = await readTargetHistories([candidate()], 41, ACCOUNT);
+    const {
+      histories: [history],
+    } = await readTargetHistories([candidate()], 41, ACCOUNT);
     expect(history.epochs).toEqual([]);
     expect(history.incompleteReason).toMatch(/checkpointNominee reverted/);
   });
 
   it('returns an unverified empty history when the quote call itself fails', async () => {
     mockSimulateContract.mockRejectedValue(new Error('gas limit'));
-    const [history] = await readTargetHistories([candidate()], 41, ACCOUNT);
+    const {
+      histories: [history],
+    } = await readTargetHistories([candidate()], 41, ACCOUNT);
     expect(history.epochs).toEqual([]);
     expect(history.incompleteReason).toMatch(/could not be read: gas limit/);
   });
 
   it("marks a chain whose deposit processor can't be read as unverified, not as empty", async () => {
     mockReadChainStates.mockRejectedValue(new Error('No deposit processor is registered'));
-    const [history] = await readTargetHistories([candidate()], 41, ACCOUNT);
+    const {
+      histories: [history],
+    } = await readTargetHistories([candidate()], 41, ACCOUNT);
     expect(history.epochs).toEqual([]);
     expect(history.incompleteReason).toMatch(/Chain 100 could not be quoted/);
     expect(mockSimulateContract).not.toHaveBeenCalled();
   });
 
-  it(`quotes at most ${MAX_QUOTED_EPOCHS} epochs and says the rest are not quoted`, async () => {
-    const range = MAX_QUOTED_EPOCHS + 4;
+  // Regression (review B2): the whole eligible history is quoted, chunk by chunk.
+  it('quotes a long history in full, overriding the cursor for each later chunk', async () => {
+    const range = 2 * QUOTE_CHUNK_EPOCHS + 5;
+    const perEpoch = Array.from(
+      { length: range },
+      (_, i) => [BigInt(i % 7 === 0 ? 1 : 0), BigInt(0)] as [bigint, bigint],
+    );
+    dispenserFor(10, perEpoch);
+
+    const {
+      histories: [history],
+    } = await readTargetHistories([candidate({ cursor: 10 })], 10 + range, ACCOUNT);
+
+    expect(history.incompleteReason).toBeUndefined();
+    expect(history.epochs).toHaveLength(range);
+    expect(history.epochs.map((e) => e.incentive)).toEqual(perEpoch.map(([inc]) => inc));
+    const calls = mockSimulateContract.mock.calls.map(([, params]) => params);
+    expect(calls).toHaveLength(3);
+    expect(calls[0].stateOverride).toBeUndefined();
+    const slot = cursorSlotOf(getNomineeHash(T1, 100) as Hex);
+    expect(calls[1].stateOverride).toEqual([
+      expect.objectContaining({ stateDiff: [{ slot, value: expect.any(String) }] }),
+    ]);
+    expect(Number(BigInt(calls[1].stateOverride[0].stateDiff[0].value))).toBe(
+      10 + QUOTE_CHUNK_EPOCHS,
+    );
+    expect(Number(BigInt(calls[2].stateOverride[0].stateDiff[0].value))).toBe(
+      10 + 2 * QUOTE_CHUNK_EPOCHS,
+    );
+  });
+
+  it('marks a target unverified when the RPC ignores the cursor override', async () => {
+    const range = QUOTE_CHUNK_EPOCHS + 3;
     dispenserFor(
       10,
       Array.from({ length: range }, () => [BigInt(1), BigInt(0)] as [bigint, bigint]),
+      { ignoreOverride: true },
     );
-    const [history] = await readTargetHistories([candidate({ cursor: 10 })], 10 + range, ACCOUNT);
-    expect(history.epochs).toHaveLength(MAX_QUOTED_EPOCHS);
-    expect(history.incompleteReason).toMatch(new RegExp(`first ${MAX_QUOTED_EPOCHS} of ${range}`));
+    const {
+      histories: [history],
+    } = await readTargetHistories([candidate({ cursor: 10 })], 10 + range, ACCOUNT);
+    expect(history.epochs).toHaveLength(QUOTE_CHUNK_EPOCHS);
+    expect(history.incompleteReason).toMatch(/did not apply the cursor override/);
+  });
+
+  it('derives the cursor slot of the verified storage layout (mapping at slot 5)', () => {
+    const hash = getNomineeHash(T1, 100) as Hex;
+    expect(CURSOR_MAPPING_SLOT).toBe(BigInt(5));
+    expect(cursorSlotOf(hash)).toBe(
+      keccak256(encodeAbiParameters([{ type: 'bytes32' }, { type: 'uint256' }], [hash, BigInt(5)])),
+    );
+  });
+
+  it('returns the withheld OLAS of each quoted chain', async () => {
+    mockReadChainStates.mockResolvedValue([
+      { processor: '0x1', bridgingDecimals: BigInt(18), withheldAmount: BigInt(9) },
+    ]);
+    dispenserFor(40, [[BigInt(1), BigInt(0)]]);
+    const { withheldByChain } = await readTargetHistories([candidate()], 41, ACCOUNT);
+    expect(withheldByChain).toEqual({ 100: BigInt(9) });
   });
 
   it('skips candidates with nothing to claim without reading them', async () => {
-    const histories = await readTargetHistories([candidate({ cursor: 53 })], 53, ACCOUNT);
+    const { histories } = await readTargetHistories([candidate({ cursor: 53 })], 53, ACCOUNT);
     expect(histories).toEqual([]);
     expect(mockSimulateContract).not.toHaveBeenCalled();
   });

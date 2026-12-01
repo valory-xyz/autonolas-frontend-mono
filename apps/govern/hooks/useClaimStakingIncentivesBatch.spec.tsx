@@ -10,10 +10,10 @@ import {
 
 import { governReducer } from 'store/govern';
 import type { ClaimStep, CursorChange } from 'common-util/functions/claim-batches';
+import { nomineeKey } from 'common-util/functions/nominee-key';
 
 import {
   PENDING_RECEIPT_POLL_MS,
-  quoteDiffersFromPlan,
   stillPendingMessage,
   useClaimStakingIncentivesBatch,
 } from './useClaimStakingIncentivesBatch';
@@ -44,10 +44,18 @@ jest.mock('common-util/config/wagmi', () => ({ wagmiConfig: {} }));
 
 class RevertError extends Error {}
 const mockPrepareClaim = jest.fn();
+/**
+ * While set, answers the first click (`prepareClaimForStep`) so `mockPrepareClaim` and its queued
+ * answers apply to the re-simulation at confirmation, where the send-path guards run.
+ */
+const mockPrepareOverride: { current: ((...args: unknown[]) => unknown) | null } = {
+  current: null,
+};
 jest.mock('common-util/functions/staking-incentives-claim', () => ({
   getUnclaimedReason: jest.requireActual('common-util/functions/staking-incentives-claim')
     .getUnclaimedReason,
-  prepareClaim: (...args: unknown[]) => mockPrepareClaim(...args),
+  prepareClaim: (...args: unknown[]) =>
+    mockPrepareOverride.current ? mockPrepareOverride.current(...args) : mockPrepareClaim(...args),
   isContractRevert: (error: unknown) => error instanceof RevertError,
   toClaimError: (error: Error) =>
     error.message === 'rejected'
@@ -55,21 +63,72 @@ jest.mock('common-util/functions/staking-incentives-claim', () => ({
       : { kind: 'other', message: error.message },
 }));
 
+/** A one-target step processing epoch 9, which pays and returns nothing. */
 const batch = (target: Address): ClaimStep => ({
   batch: [[100], [[target]]],
   numClaimedEpochs: 1,
-  entries: [],
+  entries: [
+    {
+      target,
+      chainId: 100,
+      fromEpoch: 9,
+      toEpoch: 10,
+      incentive: BigInt(0),
+      returnAmount: BigInt(0),
+      isUnverified: false,
+    },
+  ],
+  withheldReturns: [],
 });
 const FIRST = batch('0x0000000000000000000000000000000000000001');
 const REBUILT = batch('0x0000000000000000000000000000000000000002');
-const prepared = (forStep: ClaimStep) => ({
-  quotes: forStep.batch[0].map((chainId, i) => ({ chainId, targets: forStep.batch[1][i] })),
+/** What `prepareClaim` returns for `forStep`, matching it exactly unless `overrides` say not. */
+const prepared = (
+  forStep: ClaimStep,
+  overrides: { incentive?: bigint; returnAmount?: bigint; toEpoch?: number; value?: bigint } = {},
+) => ({
+  quotes: forStep.batch[0].map((chainId, i) => ({
+    chainId,
+    targets: forStep.batch[1][i],
+    incentives: forStep.batch[1][i].map(() => overrides.incentive ?? BigInt(0)),
+    returns: forStep.batch[1][i].map(() => overrides.returnAmount ?? BigInt(0)),
+    fromEpochs: forStep.batch[1][i].map(() => 9),
+    toEpochs: forStep.batch[1][i].map(() => overrides.toEpoch ?? 10),
+    withheldUsed: BigInt(0),
+  })),
   batch: forStep.batch,
+  numClaimedEpochs: BigInt(forStep.numClaimedEpochs),
+  fees: {
+    value: overrides.value ?? BigInt(0),
+    gas: BigInt(100),
+    maxFeePerGas: null,
+    maxGasCost: null,
+  },
   request: { args: forStep.batch, gas: BigInt(100) },
 });
 
-/** What the batches hook would return: each batch's first target claimed through epoch 10. */
-const claimedThroughOf = (forStep: ClaimStep) => ({ [forStep.batch[1][0][0]]: 10 });
+/** The cursors a confirmed claim of `forStep` records: the end of its window, by nominee. */
+const claimedThroughOf = (forStep: ClaimStep) => ({
+  [nomineeKey(100, forStep.batch[1][0][0])]: 10,
+});
+
+type HookResult = { current: ReturnType<typeof useClaimStakingIncentivesBatch> };
+
+/** The first click: simulates `step` and shows it, answered without consuming the mock's queue. */
+const prepareOnly = async (hook: HookResult, step: ClaimStep) => {
+  mockPrepareOverride.current = () => Promise.resolve(prepared(step));
+  try {
+    await act(() => hook.current.prepareClaimForStep(step));
+  } finally {
+    mockPrepareOverride.current = null;
+  }
+};
+
+/** Both clicks of a claim: prepare (review), then confirm (re-simulate and send). */
+const claimThrough = async (hook: HookResult, step: ClaimStep) => {
+  await prepareOnly(hook, step);
+  await act(() => hook.current.confirmPreparedClaim());
+};
 
 // One store per test, shared by every mount in it, as the app shares one across modal reopens.
 let store = configureStore({ reducer: { govern: governReducer } });
@@ -85,12 +144,11 @@ const setup = (rebuiltBatches: ClaimStep[] = [REBUILT], change: CursorChange = '
     onReceiptLookupFailed: jest.fn(),
     refetchClaimableBatches: jest.fn().mockResolvedValue({ steps: rebuiltBatches, change }),
     onBatchesRebuilt: jest.fn(),
-    getClaimedThrough: jest.fn(claimedThroughOf),
   };
   const { result, unmount, rerender } = renderHook(() => useClaimStakingIncentivesBatch(props), {
     wrapper,
   });
-  const claim = () => act(() => result.current.claimIncentivesForBatch(FIRST));
+  const claim = () => claimThrough(result, FIRST);
   return { props, claim, result, unmount, rerender };
 };
 
@@ -166,36 +224,22 @@ describe('useClaimStakingIncentivesBatch', () => {
     );
   });
 
-  it('rebuilds from fresh cursors after a concurrent claim and sends the rebuilt batch', async () => {
+  // Regression (review B1): a concurrent rebuild stops for review; it never reaches the wallet.
+  it('stops for review after a concurrent claim, instead of sending the rebuilt step', async () => {
     mockPrepareClaim
       .mockRejectedValueOnce(new RevertError('cursor moved'))
       .mockResolvedValueOnce(prepared(REBUILT));
-    const { props, claim } = setup();
-
-    await claim();
-
-    // Once for the revert, once after the confirmation.
-    expect(props.refetchClaimableBatches).toHaveBeenCalledTimes(2);
-    expect(props.onBatchesRebuilt).toHaveBeenCalledTimes(2);
-    expect(mockPrepareClaim).toHaveBeenLastCalledWith(REBUILT.batch, ACCOUNT, BigInt(1));
-    expect(mockWriteContract).toHaveBeenCalledWith({}, { args: REBUILT.batch, gas: BigInt(100) });
-    expect(props.onSuccess).toHaveBeenCalledTimes(1);
-    // The batch that was sent, not the one the claim started from.
-    expect(props.getClaimedThrough).toHaveBeenCalledWith(REBUILT);
-    expect(ownClaims()).toEqual(claimedThroughOf(REBUILT));
-  });
-
-  it('reports a retry that fails with an error that is not a revert as is, without a second refresh', async () => {
-    mockPrepareClaim
-      .mockRejectedValueOnce(new RevertError('cursor moved'))
-      .mockRejectedValueOnce(new Error('rpc down'));
-    const { props, claim } = setup();
+    const { props, claim, result } = setup();
 
     await claim();
 
     expect(props.refetchClaimableBatches).toHaveBeenCalledTimes(1);
-    expect(props.onNotice).toHaveBeenCalledWith({ kind: 'other', message: 'rpc down' });
+    expect(props.onBatchesRebuilt).toHaveBeenCalledTimes(1);
+    expect(props.onNotice).toHaveBeenCalledWith({ kind: 'claims-changed' });
+    expect(mockPrepareClaim).toHaveBeenCalledTimes(1);
     expect(mockWriteContract).not.toHaveBeenCalled();
+    expect(result.current.prepared).toBeNull();
+    expect(pendingStatuses()).toEqual([]);
   });
 
   it('reports the revert, not a failed refresh after it', async () => {
@@ -212,21 +256,6 @@ describe('useClaimStakingIncentivesBatch', () => {
     );
   });
 
-  it('reports the retry revert, not a failed refresh after it', async () => {
-    mockPrepareClaim
-      .mockRejectedValueOnce(new RevertError('cursor moved'))
-      .mockRejectedValueOnce(new RevertError('WrongAmount(1, 0)'));
-    const { props, claim } = setup();
-    props.refetchClaimableBatches
-      .mockResolvedValueOnce({ steps: [REBUILT], change: 'concurrent' })
-      .mockRejectedValueOnce(new Error('rate limited'));
-
-    await claim();
-
-    expect(props.refetchClaimableBatches).toHaveBeenCalledTimes(2);
-    expect(props.onNotice).toHaveBeenCalledWith({ kind: 'other', message: 'WrongAmount(1, 0)' });
-  });
-
   it('reports nothing to claim when the rebuild leaves no batch', async () => {
     mockPrepareClaim.mockRejectedValueOnce(new RevertError('cursor moved'));
     const { props, claim } = setup([]);
@@ -234,31 +263,6 @@ describe('useClaimStakingIncentivesBatch', () => {
     await claim();
 
     expect(props.onNotice).toHaveBeenCalledWith({ kind: 'nothing-to-claim' });
-    expect(mockWriteContract).not.toHaveBeenCalled();
-  });
-
-  it('reports nothing to claim when the second refresh leaves no batch', async () => {
-    mockPrepareClaim.mockRejectedValue(new RevertError('cursor moved'));
-    const { props, claim } = setup();
-    props.refetchClaimableBatches
-      .mockResolvedValueOnce({ steps: [REBUILT], change: 'concurrent' })
-      .mockResolvedValueOnce({ steps: [], change: 'concurrent' });
-
-    await claim();
-
-    expect(props.onNotice).toHaveBeenCalledWith({ kind: 'nothing-to-claim' });
-    expect(mockWriteContract).not.toHaveBeenCalled();
-  });
-
-  it('rebuilds only once, then refreshes and reports that claims changed', async () => {
-    mockPrepareClaim.mockRejectedValue(new RevertError('cursor moved'));
-    const { props, claim } = setup();
-
-    await claim();
-
-    expect(mockPrepareClaim).toHaveBeenCalledTimes(2);
-    expect(props.refetchClaimableBatches).toHaveBeenCalledTimes(2);
-    expect(props.onNotice).toHaveBeenCalledWith({ kind: 'claims-changed' });
     expect(mockWriteContract).not.toHaveBeenCalled();
   });
 
@@ -327,21 +331,6 @@ describe('useClaimStakingIncentivesBatch', () => {
     expect(props.onBatchesRebuilt).toHaveBeenCalledTimes(1);
   });
 
-  it('reports the second revert as is when the cursors did not move again', async () => {
-    mockPrepareClaim
-      .mockRejectedValueOnce(new RevertError('cursor moved'))
-      .mockRejectedValueOnce(new RevertError('WrongAmount(1, 0)'));
-    const { props, claim } = setup();
-    props.refetchClaimableBatches
-      .mockResolvedValueOnce({ steps: [REBUILT], change: 'concurrent' })
-      .mockResolvedValueOnce({ steps: [REBUILT], change: 'none' });
-
-    await claim();
-
-    expect(props.onBatchesRebuilt).toHaveBeenCalledTimes(1);
-    expect(props.onNotice).toHaveBeenCalledWith({ kind: 'other', message: 'WrongAmount(1, 0)' });
-  });
-
   it('logs the original error before reporting it', async () => {
     const error = new Error('rpc down');
     mockPrepareClaim.mockRejectedValue(error);
@@ -374,8 +363,9 @@ describe('useClaimStakingIncentivesBatch', () => {
     const { result } = setup();
 
     let claiming: Promise<void> = Promise.resolve();
+    await prepareOnly(result, FIRST);
     await act(async () => {
-      claiming = result.current.claimIncentivesForBatch(FIRST);
+      claiming = result.current.confirmPreparedClaim();
     });
     expect(result.current.claimButtonState).toBe('pending');
     expect(result.current.pendingHash).toBe(HASH);
@@ -551,12 +541,13 @@ describe('useClaimStakingIncentivesBatch', () => {
         new WaitForTransactionReceiptTimeoutError({ hash: HASH }),
       );
 
-    it('refuses a claim from a reopened modal while the first is still being prepared', async () => {
+    it('refuses a claim from a reopened modal while the first is still being prepared, and drops the closed one', async () => {
       const finishPrepare = prepareLater();
       const first = setup();
       let firstClaim: Promise<void> = Promise.resolve();
+      await prepareOnly(first.result, FIRST);
       await act(async () => {
-        firstClaim = first.result.current.claimIncentivesForBatch(FIRST);
+        firstClaim = first.result.current.confirmPreparedClaim();
       });
       first.unmount();
 
@@ -575,7 +566,9 @@ describe('useClaimStakingIncentivesBatch', () => {
         finishPrepare(prepared(FIRST));
         await firstClaim;
       });
-      expect(mockWriteContract).toHaveBeenCalledTimes(1);
+      // Its modal closed before the wallet opened, so the first claim is dropped, not sent.
+      expect(mockWriteContract).not.toHaveBeenCalled();
+      expect(pendingStatuses()).toEqual([]);
     });
 
     it('lets a reopened modal dismiss a claim whose wallet never answered', async () => {
@@ -583,8 +576,9 @@ describe('useClaimStakingIncentivesBatch', () => {
       // The wallet prompt was closed without an answer: no hash ever comes back.
       mockWriteContract.mockReturnValueOnce(new Promise(() => undefined));
       const first = setup();
+      await prepareOnly(first.result, FIRST);
       await act(async () => {
-        first.result.current.claimIncentivesForBatch(FIRST);
+        first.result.current.confirmPreparedClaim();
       });
       // While this mount is still sending, the entry is not stale.
       expect(first.result.current.canDismissPendingClaim).toBe(false);
@@ -612,16 +606,18 @@ describe('useClaimStakingIncentivesBatch', () => {
       );
       const first = setup();
       let firstClaim: Promise<void> = Promise.resolve();
+      await prepareOnly(first.result, FIRST);
       await act(async () => {
-        firstClaim = first.result.current.claimIncentivesForBatch(FIRST);
+        firstClaim = first.result.current.confirmPreparedClaim();
       });
       first.unmount();
       const reopened = setup();
       act(() => reopened.result.current.dismissPendingClaim());
       // The newer claim is still being prepared when the dismissed wallet request fails.
       mockPrepareClaim.mockReturnValueOnce(new Promise(() => undefined));
+      await prepareOnly(reopened.result, FIRST);
       await act(async () => {
-        reopened.result.current.claimIncentivesForBatch(FIRST);
+        reopened.result.current.confirmPreparedClaim();
       });
 
       await act(async () => {
@@ -642,14 +638,16 @@ describe('useClaimStakingIncentivesBatch', () => {
       );
       const first = setup();
       let firstClaim: Promise<void> = Promise.resolve();
+      await prepareOnly(first.result, FIRST);
       await act(async () => {
-        firstClaim = first.result.current.claimIncentivesForBatch(FIRST);
+        firstClaim = first.result.current.confirmPreparedClaim();
       });
       first.unmount();
       const reopened = setup();
       act(() => reopened.result.current.dismissPendingClaim());
+      await prepareOnly(reopened.result, FIRST);
       await act(async () => {
-        reopened.result.current.claimIncentivesForBatch(FIRST);
+        reopened.result.current.confirmPreparedClaim();
       });
       expect(pendingStatuses()).toEqual([`waiting ${HASH}`]);
 
@@ -667,8 +665,9 @@ describe('useClaimStakingIncentivesBatch', () => {
       const signFirst = signLater();
       mockWaitForTransactionReceipt.mockReturnValue(new Promise(() => undefined));
       const first = setup();
+      await prepareOnly(first.result, FIRST);
       await act(async () => {
-        first.result.current.claimIncentivesForBatch(FIRST);
+        first.result.current.confirmPreparedClaim();
       });
       first.unmount();
       const reopened = setup();
@@ -696,15 +695,17 @@ describe('useClaimStakingIncentivesBatch', () => {
             }),
       );
       const first = setup();
+      await prepareOnly(first.result, FIRST);
       await act(async () => {
-        first.result.current.claimIncentivesForBatch(FIRST);
+        first.result.current.confirmPreparedClaim();
       });
       first.unmount();
       const reopened = setup();
       act(() => reopened.result.current.dismissPendingClaim());
       let newerClaim: Promise<void> = Promise.resolve();
+      await prepareOnly(reopened.result, FIRST);
       await act(async () => {
-        newerClaim = reopened.result.current.claimIncentivesForBatch(FIRST);
+        newerClaim = reopened.result.current.confirmPreparedClaim();
       });
 
       await act(async () => {
@@ -732,8 +733,9 @@ describe('useClaimStakingIncentivesBatch', () => {
       const settle = settleLater();
       const first = setup();
       let firstClaim: Promise<void> = Promise.resolve();
+      await prepareOnly(first.result, FIRST);
       await act(async () => {
-        firstClaim = first.result.current.claimIncentivesForBatch(FIRST);
+        firstClaim = first.result.current.confirmPreparedClaim();
       });
       first.unmount();
       const reopened = setup();
@@ -754,8 +756,9 @@ describe('useClaimStakingIncentivesBatch', () => {
       const settle = settleLater();
       const first = setup();
       let firstClaim: Promise<void> = Promise.resolve();
+      await prepareOnly(first.result, FIRST);
       await act(async () => {
-        firstClaim = first.result.current.claimIncentivesForBatch(FIRST);
+        firstClaim = first.result.current.confirmPreparedClaim();
       });
       first.unmount();
       const reopened = setup();
@@ -775,8 +778,9 @@ describe('useClaimStakingIncentivesBatch', () => {
       const settle = settleLater();
       const { props, result } = setup();
       let claiming: Promise<void> = Promise.resolve();
+      await prepareOnly(result, FIRST);
       await act(async () => {
-        claiming = result.current.claimIncentivesForBatch(FIRST);
+        claiming = result.current.confirmPreparedClaim();
       });
       expect(pendingStatuses()).toEqual([`waiting ${HASH}`]);
 
@@ -793,8 +797,9 @@ describe('useClaimStakingIncentivesBatch', () => {
       const finishPrepare = prepareLater();
       const first = setup();
       let firstClaim: Promise<void> = Promise.resolve();
+      await prepareOnly(first.result, FIRST);
       await act(async () => {
-        firstClaim = first.result.current.claimIncentivesForBatch(FIRST);
+        firstClaim = first.result.current.confirmPreparedClaim();
       });
       first.unmount();
       const reopened = setup();
@@ -809,24 +814,23 @@ describe('useClaimStakingIncentivesBatch', () => {
       expect(reopened.props.refetchClaimableBatches).not.toHaveBeenCalled();
     });
 
-    it('records the cursors taken when the claim was sent, not those known at confirmation', async () => {
+    it('records the window ends of the transaction it sent', async () => {
       mockPrepareClaim.mockResolvedValue(prepared(FIRST));
       const settle = settleLater();
       const { props, result } = setup();
       let claiming: Promise<void> = Promise.resolve();
+      await prepareOnly(result, FIRST);
       await act(async () => {
-        claiming = result.current.claimIncentivesForBatch(FIRST);
+        claiming = result.current.confirmPreparedClaim();
       });
-      // By confirmation the cursors have moved on, e.g. after a refresh read the claim.
-      props.getClaimedThrough.mockReturnValue({});
-
       await act(async () => {
         settle({ status: 'success', transactionHash: HASH });
         await claiming;
       });
 
-      expect(props.getClaimedThrough).toHaveBeenCalledTimes(1);
+      // The end of each prepared window, taken when it was sent.
       expect(ownClaims()).toEqual(claimedThroughOf(FIRST));
+      expect(props.onSuccess).toHaveBeenCalledTimes(1);
     });
 
     it('records a claim before clearing its entry, so another mount reads it as its own', async () => {
@@ -853,15 +857,17 @@ describe('useClaimStakingIncentivesBatch', () => {
       const signFirst = signLater();
       mockWaitForTransactionReceipt.mockReturnValue(new Promise(() => undefined));
       const first = setup();
+      await prepareOnly(first.result, FIRST);
       await act(async () => {
-        first.result.current.claimIncentivesForBatch(FIRST);
+        first.result.current.confirmPreparedClaim();
       });
       first.unmount();
       const reopened = setup();
       act(() => reopened.result.current.dismissPendingClaim());
       mockPrepareClaim.mockReturnValueOnce(new Promise(() => undefined));
+      await prepareOnly(reopened.result, FIRST);
       await act(async () => {
-        reopened.result.current.claimIncentivesForBatch(FIRST);
+        reopened.result.current.confirmPreparedClaim();
       });
 
       await act(async () => {
@@ -882,8 +888,9 @@ describe('useClaimStakingIncentivesBatch', () => {
       const finishPrepare = prepareLater();
       const { result } = setup();
       let claiming: Promise<void> = Promise.resolve();
+      await prepareOnly(result, FIRST);
       await act(async () => {
-        claiming = result.current.claimIncentivesForBatch(FIRST);
+        claiming = result.current.confirmPreparedClaim();
       });
       expect(result.current.claimButtonState).toBe('preparing');
 
@@ -897,10 +904,11 @@ describe('useClaimStakingIncentivesBatch', () => {
     it('refuses a second click before the first has re-rendered', async () => {
       mockPrepareClaim.mockResolvedValue(prepared(FIRST));
       const { props, result } = setup();
+      await prepareOnly(result, FIRST);
 
       await act(async () => {
-        const { claimIncentivesForBatch } = result.current;
-        await Promise.all([claimIncentivesForBatch(FIRST), claimIncentivesForBatch(FIRST)]);
+        const { confirmPreparedClaim } = result.current;
+        await Promise.all([confirmPreparedClaim(), confirmPreparedClaim()]);
       });
 
       expect(mockPrepareClaim).toHaveBeenCalledTimes(1);
@@ -926,11 +934,8 @@ describe('useClaimStakingIncentivesBatch', () => {
         [REBUILT],
       ],
       [
-        'claims changed twice',
-        () =>
-          mockPrepareClaim
-            .mockRejectedValueOnce(new RevertError('cursor moved'))
-            .mockRejectedValueOnce(new RevertError('cursor moved again')),
+        'a concurrent claim stopped it for review',
+        () => mockPrepareClaim.mockRejectedValueOnce(new RevertError('cursor moved')),
         [REBUILT],
       ],
       [
@@ -1008,8 +1013,9 @@ describe('useClaimStakingIncentivesBatch', () => {
       mockPrepareClaim.mockResolvedValue(prepared(FIRST));
       settleLater();
       const first = setup();
+      await prepareOnly(first.result, FIRST);
       await act(async () => {
-        first.result.current.claimIncentivesForBatch(FIRST);
+        first.result.current.confirmPreparedClaim();
       });
       first.unmount();
 
@@ -1084,28 +1090,12 @@ describe('useClaimStakingIncentivesBatch', () => {
         const { unmount } = await timedOutClaim();
         unmount();
         // The reopened modal's cursors are still loading, so it knows of no claimed cursors.
-        const reopened = setup();
-        reopened.props.getClaimedThrough.mockReturnValue({});
+        setup();
         mockGetTransactionReceipt.mockResolvedValue({ status: 'success', transactionHash: HASH });
 
         await poll();
 
-        expect(reopened.props.getClaimedThrough).not.toHaveBeenCalled();
         expect(ownClaims()).toEqual(claimedThroughOf(FIRST));
-      });
-
-      it('keeps the rebuilt batch for a late confirmation, not the one the claim started from', async () => {
-        mockPrepareClaim
-          .mockRejectedValueOnce(new RevertError('cursor moved'))
-          .mockResolvedValueOnce(prepared(REBUILT));
-        timeOut();
-        const { claim } = setup();
-        await claim();
-        mockGetTransactionReceipt.mockResolvedValue({ status: 'success', transactionHash: HASH });
-
-        await poll();
-
-        expect(ownClaims()).toEqual(claimedThroughOf(REBUILT));
       });
 
       it('looks the receipt up on mainnet', async () => {
@@ -1210,8 +1200,9 @@ describe('useClaimStakingIncentivesBatch', () => {
         const signFirst = signLater();
         timeOut();
         const first = setup();
+        await prepareOnly(first.result, FIRST);
         await act(async () => {
-          first.result.current.claimIncentivesForBatch(FIRST);
+          first.result.current.confirmPreparedClaim();
         });
         first.unmount();
         const reopened = setup();
@@ -1253,86 +1244,143 @@ describe('useClaimStakingIncentivesBatch', () => {
       });
     });
   });
-  describe('historical plan steps', () => {
-    const TARGET: Address = '0x0000000000000000000000000000000000000001';
-    const stepWith = (
-      incentive: bigint,
-      isUnverified = false,
-      numClaimedEpochs = 1,
-    ): ClaimStep => ({
-      batch: [[100], [[TARGET]]],
-      numClaimedEpochs,
-      entries: [{ target: TARGET, chainId: 100, incentive, isUnverified }],
-    });
-    const preparedWith = (step: ClaimStep, incentive: bigint) => ({
-      quotes: [{ chainId: 100, targets: [TARGET], incentives: [incentive] }],
-      batch: step.batch,
-      request: { args: step.batch, gas: BigInt(100) },
-    });
-
-    it("simulates with the step's live numClaimedEpochs", async () => {
-      const step = stepWith(BigInt(5), false, 3);
-      mockPrepareClaim.mockResolvedValue(preparedWith(step, BigInt(5)));
+  describe('review before the wallet (review B1, B3)', () => {
+    it('the first click only prepares: it shows the claim, its ETH and gas, and sends nothing', async () => {
       const { result } = setup();
+      mockPrepareClaim.mockResolvedValue(prepared(FIRST, { value: BigInt(7) }));
 
-      await act(() => result.current.claimIncentivesForBatch(step));
-
-      expect(mockPrepareClaim).toHaveBeenCalledWith(step.batch, ACCOUNT, BigInt(3));
-      expect(mockWriteContract).toHaveBeenCalledTimes(1);
-    });
-
-    it('does not open the wallet when the simulation differs from the preview', async () => {
-      const step = stepWith(BigInt(5));
-      mockPrepareClaim.mockResolvedValue(preparedWith(step, BigInt(4)));
-      const { props, result } = setup();
-
-      await act(() => result.current.claimIncentivesForBatch(step));
+      await act(() => result.current.prepareClaimForStep(FIRST));
 
       expect(mockWriteContract).not.toHaveBeenCalled();
-      expect(props.onNotice).toHaveBeenCalledWith({ kind: 'quote-changed' });
-      expect(props.refetchClaimableBatches).toHaveBeenCalledTimes(1);
-      // Nothing was sent, so the next claim may send.
+      expect(result.current.prepared).toMatchObject({
+        differences: [],
+        reviewedAgainst: 'plan',
+        summary: { value: BigInt(7), gas: BigInt(100), numClaimedEpochs: 1 },
+      });
       expect(pendingStatuses()).toEqual([]);
     });
 
-    it('does not compare an entry the plan marks unverified', async () => {
-      const step = stepWith(BigInt(5), true);
-      mockPrepareClaim.mockResolvedValue(preparedWith(step, BigInt(9)));
+    it('lists how the prepared claim differs from the plan step the user reviewed', async () => {
+      const { result } = setup();
+      mockPrepareClaim.mockResolvedValue(prepared(FIRST, { returnAmount: BigInt(5), toEpoch: 11 }));
+
+      await act(() => result.current.prepareClaimForStep(FIRST));
+
+      expect(result.current.prepared?.differences.map((d) => d.kind)).toEqual([
+        'epochs',
+        'returnAmount',
+      ]);
+    });
+
+    it("simulates with the step's live numClaimedEpochs", async () => {
+      const step = { ...FIRST, numClaimedEpochs: 3 };
+      mockPrepareClaim.mockResolvedValue(prepared(step));
       const { result } = setup();
 
-      await act(() => result.current.claimIncentivesForBatch(step));
+      await act(() => result.current.prepareClaimForStep(step));
+
+      expect(mockPrepareClaim).toHaveBeenCalledWith(step.batch, ACCOUNT, BigInt(3));
+    });
+
+    it('confirming re-simulates and sends only what was confirmed', async () => {
+      mockPrepareClaim.mockResolvedValue(prepared(FIRST));
+      const { result } = setup();
+
+      await act(() => result.current.prepareClaimForStep(FIRST));
+      await act(() => result.current.confirmPreparedClaim());
+
+      expect(mockPrepareClaim).toHaveBeenCalledTimes(2);
+      expect(mockWriteContract).toHaveBeenCalledTimes(1);
+      expect(result.current.prepared).toBeNull();
+    });
+
+    it.each([
+      ['a changed epoch range', { toEpoch: 11 }, 'epochs'],
+      ['a changed return', { returnAmount: BigInt(1) }, 'returnAmount'],
+      ['a changed incentive', { incentive: BigInt(1) }, 'incentive'],
+      ['more ETH', { value: BigInt(1) }, 'value'],
+    ])(
+      'asks again, sending nothing, when the re-simulation finds %s',
+      async (_, overrides, kind) => {
+        const { props, result } = setup();
+        mockPrepareClaim
+          .mockResolvedValueOnce(prepared(FIRST))
+          .mockResolvedValueOnce(prepared(FIRST, overrides));
+
+        await act(() => result.current.prepareClaimForStep(FIRST));
+        await act(() => result.current.confirmPreparedClaim());
+
+        expect(mockWriteContract).not.toHaveBeenCalled();
+        expect(props.onNotice).toHaveBeenCalledWith({ kind: 'confirmation-required' });
+        expect(result.current.prepared).toMatchObject({
+          reviewedAgainst: 'previous-preparation',
+          differences: [expect.objectContaining({ kind })],
+        });
+        expect(pendingStatuses()).toEqual([]);
+
+        // Confirming the changed claim sends it, if nothing changes again.
+        mockPrepareClaim.mockResolvedValueOnce(prepared(FIRST, overrides));
+        await act(() => result.current.confirmPreparedClaim());
+        expect(mockWriteContract).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it('sends with less ETH than confirmed without asking again', async () => {
+      const { result } = setup();
+      mockPrepareClaim
+        .mockResolvedValueOnce(prepared(FIRST, { value: BigInt(9) }))
+        .mockResolvedValueOnce(prepared(FIRST, { value: BigInt(8) }));
+
+      await act(() => result.current.prepareClaimForStep(FIRST));
+      await act(() => result.current.confirmPreparedClaim());
 
       expect(mockWriteContract).toHaveBeenCalledTimes(1);
     });
 
-    it('records the cursor the confirmed step moved to', async () => {
-      const step = stepWith(BigInt(5));
-      mockPrepareClaim.mockResolvedValue(preparedWith(step, BigInt(5)));
+    it('stops for review when the first preparation reverts after a concurrent claim', async () => {
       const { props, result } = setup();
+      mockPrepareClaim.mockRejectedValueOnce(new RevertError('cursor moved'));
 
-      await act(() => result.current.claimIncentivesForBatch(step));
+      await act(() => result.current.prepareClaimForStep(FIRST));
 
-      expect(props.getClaimedThrough).toHaveBeenCalledWith(step);
-      expect(ownClaims()).toEqual({ [TARGET]: 10 });
-    });
-  });
-
-  describe('quoteDiffersFromPlan', () => {
-    const T: Address = '0x00000000000000000000000000000000000000Ab';
-    const entry = { target: T, chainId: 100, incentive: BigInt(7), isUnverified: false };
-
-    it('matches targets case-insensitively and compares incentives', () => {
-      const quotes = [
-        { chainId: 100, targets: [T.toLowerCase() as Address], incentives: [BigInt(7)] },
-      ];
-      expect(quoteDiffersFromPlan({ entries: [entry] }, quotes)).toBe(false);
-      expect(quoteDiffersFromPlan({ entries: [{ ...entry, incentive: BigInt(8) }] }, quotes)).toBe(
-        true,
-      );
+      expect(props.onNotice).toHaveBeenCalledWith({ kind: 'claims-changed' });
+      expect(result.current.prepared).toBeNull();
+      expect(mockWriteContract).not.toHaveBeenCalled();
     });
 
-    it('ignores a target missing from the quotes', () => {
-      expect(quoteDiffersFromPlan({ entries: [entry] }, [])).toBe(false);
+    it('discarding a prepared claim means confirm sends nothing', async () => {
+      mockPrepareClaim.mockResolvedValue(prepared(FIRST));
+      const { result } = setup();
+
+      await act(() => result.current.prepareClaimForStep(FIRST));
+      act(() => result.current.discardPreparedClaim());
+      await act(() => result.current.confirmPreparedClaim());
+
+      expect(mockWriteContract).not.toHaveBeenCalled();
+    });
+
+    it('drops a preparation that finishes after the modal unmounted', async () => {
+      const finish = prepareLater();
+      const { result, unmount } = setup();
+      let preparing: Promise<void> = Promise.resolve();
+      act(() => {
+        preparing = result.current.prepareClaimForStep(FIRST);
+      });
+      unmount();
+      await act(async () => {
+        finish(prepared(FIRST));
+        await preparing;
+      });
+      expect(mockWriteContract).not.toHaveBeenCalled();
+    });
+
+    it('records each target by chain and address (review B5)', async () => {
+      mockPrepareClaim.mockResolvedValue(prepared(FIRST));
+      const { claim } = setup();
+      await claim();
+      expect(Object.keys(ownClaims())).toEqual([
+        nomineeKey(100, '0x0000000000000000000000000000000000000001'),
+      ]);
     });
   });
 });

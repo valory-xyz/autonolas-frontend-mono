@@ -3,8 +3,12 @@ import {
   type Address,
   type Hex,
   decodeFunctionResult,
+  encodeAbiParameters,
   encodeFunctionData,
+  keccak256,
   multicall3Abi,
+  numberToHex,
+  pad,
   parseAbi,
   zeroHash,
 } from 'viem';
@@ -22,10 +26,26 @@ import type { EpochEffect, TargetHistory } from './historical-claim-plan';
 import { readChainStates } from './staking-incentives-claim';
 
 /**
- * Epochs quoted per target. The prefix quotes below cost about n²/2 epoch iterations in one
- * `eth_call`; a longer range is quoted in part and shown as unverified.
+ * Epochs quoted per `eth_call`. A chunk of n epochs costs about n²/2 epoch iterations, so a long
+ * history is quoted chunk by chunk (see `quoteTarget`), never cut short.
  */
-export const MAX_QUOTED_EPOCHS = 26;
+export const QUOTE_CHUNK_EPOCHS = 16;
+/** Targets quoted at once, to stay within public RPC rate limits. */
+const QUOTE_CONCURRENCY = 4;
+/**
+ * Storage slot of `mapLastClaimedStakingEpochs` in the DispenserProxy's storage (verified source:
+ * after maxNumClaimingEpochs, maxNumStakingTargets, owner/_locked/paused, treasury, voteWeighting).
+ * Checked live with an `eth_call` override; every quote also re-reads the cursor to confirm it.
+ */
+export const CURSOR_MAPPING_SLOT = BigInt(5);
+
+export const cursorSlotOf = (nomineeHash: Hex) =>
+  keccak256(
+    encodeAbiParameters(
+      [{ type: 'bytes32' }, { type: 'uint256' }],
+      [nomineeHash, CURSOR_MAPPING_SLOT],
+    ),
+  );
 
 const MULTICALL3_ADDRESS = mainnet.contracts.multicall3.address;
 const CHECKPOINT_NOMINEE_ABI = parseAbi([
@@ -156,29 +176,48 @@ export const effectsFromPrefixes = (cursor: number, prefixes: Prefix[]): EpochEf
   });
 };
 
+/** Runs `fn` over `items`, at most `limit` at a time, keeping the order. */
+const mapWithConcurrency = async <T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>) => {
+  const results: R[] = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const index = next;
+      next += 1;
+      results[index] = await fn(items[index]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return results;
+};
+
+class QuoteChunkError extends Error {}
+
 /**
- * Quotes one target with the Dispenser's own historical calculation: in one simulated Multicall3
- * call it checkpoints the nominee, then calls `calculateStakingIncentives(n, ...)` for n = 1..K.
- * Each epoch is weighted by the votes at that epoch's end, so current weight plays no part.
- * Differences between consecutive quotes give each epoch's incentive and return.
+ * Quotes `length` epochs from `start` with the Dispenser's own historical calculation, in one
+ * simulated Multicall3 call: read the cursor, checkpoint the nominee, then call
+ * `calculateStakingIncentives(n, ...)` for n = 1..length. `calculateStakingIncentives` always
+ * starts at the stored cursor, so a chunk after the first overrides that storage slot to `start`;
+ * the cursor read inside the same call proves the override applied.
  */
-const quoteTarget = async (
+const quoteChunk = async (
   candidate: ClaimCandidate,
-  bound: number,
+  nomineeHash: Hex,
   bridgingDecimals: bigint,
   account: Address,
-): Promise<TargetHistory> => {
-  const range = bound - candidate.cursor;
-  const quoted = Math.min(range, MAX_QUOTED_EPOCHS);
-  const base: TargetHistory = {
-    target: candidate.target,
-    chainId: candidate.chainId,
-    cursor: candidate.cursor,
-    bound,
-    removedEpoch: candidate.removedEpoch,
-    epochs: [],
-  };
+  start: number,
+  length: number,
+): Promise<EpochEffect[]> => {
   const calls = [
+    {
+      target: DISPENSER_ADDRESS,
+      allowFailure: false,
+      callData: encodeFunctionData({
+        abi: DISPENSER.abi,
+        functionName: 'mapLastClaimedStakingEpochs',
+        args: [nomineeHash],
+      }),
+    },
     {
       target: VOTE_WEIGHTING_ADDRESS,
       allowFailure: true,
@@ -188,7 +227,7 @@ const quoteTarget = async (
         args: [candidate.target, BigInt(candidate.chainId)],
       }),
     },
-    ...Array.from({ length: quoted }, (_, i) => ({
+    ...Array.from({ length }, (_, i) => ({
       target: DISPENSER_ADDRESS,
       allowFailure: true,
       callData: encodeFunctionData({
@@ -198,6 +237,15 @@ const quoteTarget = async (
       }),
     })),
   ];
+  const stateOverride =
+    start === candidate.cursor
+      ? undefined
+      : [
+          {
+            address: DISPENSER_ADDRESS,
+            stateDiff: [{ slot: cursorSlotOf(nomineeHash), value: pad(numberToHex(start)) }],
+          },
+        ];
 
   let results: readonly { success: boolean; returnData: Hex }[];
   try {
@@ -208,19 +256,28 @@ const quoteTarget = async (
       functionName: 'aggregate3',
       args: [calls],
       account,
+      stateOverride,
     }));
   } catch (error) {
-    return { ...base, incompleteReason: `The quote could not be read: ${getErrorMessage(error)}` };
+    throw new QuoteChunkError(`The quote could not be read: ${getErrorMessage(error)}`);
   }
-  if (!results[0]?.success) {
-    return {
-      ...base,
-      incompleteReason: 'checkpointNominee reverted, so no epoch could be quoted.',
-    };
+  const cursorRead = Number(
+    decodeFunctionResult({
+      abi: DISPENSER.abi,
+      functionName: 'mapLastClaimedStakingEpochs',
+      data: results[0].returnData,
+    }),
+  );
+  if (cursorRead !== start) {
+    throw new QuoteChunkError(
+      `The RPC did not apply the cursor override for epoch ${start}, so it cannot be quoted.`,
+    );
   }
-
+  if (!results[1]?.success) {
+    throw new QuoteChunkError('checkpointNominee reverted, so no epoch could be quoted.');
+  }
   const prefixes: Prefix[] = [];
-  for (const call of results.slice(1)) {
+  for (const call of results.slice(2)) {
     if (!call.success) break;
     const [incentive, returnAmount, , , zeroWeightEpochs] = decodeFunctionResult({
       abi: DISPENSER.abi,
@@ -229,13 +286,56 @@ const quoteTarget = async (
     });
     prefixes.push({ incentive, returnAmount, zeroWeightEpochs });
   }
-  const epochs = effectsFromPrefixes(candidate.cursor, prefixes);
-  if (epochs.length === range) return { ...base, epochs };
-  const incompleteReason =
-    epochs.length < quoted
-      ? `calculateStakingIncentives reverted after ${epochs.length} of ${range} epochs.`
-      : `Quoted the first ${quoted} of ${range} unprocessed epochs; later epochs are not quoted.`;
-  return { ...base, epochs, incompleteReason };
+  const effects = effectsFromPrefixes(start, prefixes);
+  if (effects.length < length) {
+    throw Object.assign(
+      new QuoteChunkError(
+        `calculateStakingIncentives reverted at epoch ${start + effects.length}.`,
+      ),
+      { effects },
+    );
+  }
+  return effects;
+};
+
+/**
+ * Quotes a target's whole claimable range, `[cursor, bound)`, chunk by chunk. Each epoch is
+ * weighted by the votes at that epoch's end, so current weight plays no part. A chunk that cannot
+ * be quoted stops the quote there, with the reason; the target is then unverified.
+ */
+const quoteTarget = async (
+  candidate: ClaimCandidate,
+  bound: number,
+  bridgingDecimals: bigint,
+  account: Address,
+): Promise<TargetHistory> => {
+  const nomineeHash = getNomineeHash(candidate.target, candidate.chainId) as Hex;
+  const history: TargetHistory = {
+    target: candidate.target,
+    chainId: candidate.chainId,
+    cursor: candidate.cursor,
+    bound,
+    removedEpoch: candidate.removedEpoch,
+    epochs: [],
+  };
+  for (let start = candidate.cursor; start < bound; start += QUOTE_CHUNK_EPOCHS) {
+    const length = Math.min(QUOTE_CHUNK_EPOCHS, bound - start);
+    try {
+      history.epochs.push(
+        ...(await quoteChunk(candidate, nomineeHash, bridgingDecimals, account, start, length)),
+      );
+    } catch (error) {
+      const partial = (error as { effects?: EpochEffect[] }).effects ?? [];
+      history.epochs.push(...partial);
+      return {
+        ...history,
+        incompleteReason: `${getErrorMessage(error)} Quoted ${history.epochs.length} of ${
+          bound - candidate.cursor
+        } unprocessed epochs.`,
+      };
+    }
+  }
+  return history;
 };
 
 /**
@@ -246,11 +346,12 @@ export const readTargetHistories = async (
   candidates: ClaimCandidate[],
   epochCounter: number,
   account: Address,
-): Promise<TargetHistory[]> => {
+): Promise<{ histories: TargetHistory[]; withheldByChain: Partial<Record<number, bigint>> }> => {
   const claimable = candidates.filter((c) => isClaimable(c, epochCounter));
   const chainIds = [...new Set(claimable.map((c) => c.chainId))];
   const chainStates = await Promise.allSettled(chainIds.map((id) => readChainStates([id])));
   const decimalsByChain = new Map<number, bigint | Error>();
+  const withheldByChain: Partial<Record<number, bigint>> = {};
   chainIds.forEach((chainId, i) => {
     const state = chainStates[i];
     decimalsByChain.set(
@@ -259,39 +360,44 @@ export const readTargetHistories = async (
         ? state.value[0].bridgingDecimals
         : new Error(getErrorMessage(state.reason)),
     );
+    if (state.status === 'fulfilled') withheldByChain[chainId] = state.value[0].withheldAmount;
   });
 
-  return Promise.all(
-    claimable.map((candidate) => {
-      const bound = boundOf(candidate, epochCounter);
-      const decimals = decimalsByChain.get(candidate.chainId);
-      if (decimals === undefined || decimals instanceof Error) {
-        return {
-          target: candidate.target,
-          chainId: candidate.chainId,
-          cursor: candidate.cursor,
-          bound,
-          removedEpoch: candidate.removedEpoch,
-          epochs: [],
-          incompleteReason: `Chain ${candidate.chainId} could not be quoted: ${
-            decimals instanceof Error ? decimals.message : 'no deposit processor state'
-          }`,
-        };
-      }
-      return quoteTarget(candidate, bound, decimals, account);
-    }),
-  );
+  const histories = await mapWithConcurrency(claimable, QUOTE_CONCURRENCY, (candidate) => {
+    const bound = boundOf(candidate, epochCounter);
+    const decimals = decimalsByChain.get(candidate.chainId);
+    if (decimals === undefined || decimals instanceof Error) {
+      return Promise.resolve<TargetHistory>({
+        target: candidate.target,
+        chainId: candidate.chainId,
+        cursor: candidate.cursor,
+        bound,
+        removedEpoch: candidate.removedEpoch,
+        epochs: [],
+        incompleteReason: `Chain ${candidate.chainId} could not be quoted: ${
+          decimals instanceof Error ? decimals.message : 'no deposit processor state'
+        }`,
+      });
+    }
+    return quoteTarget(candidate, bound, decimals, account);
+  });
+  return { histories, withheldByChain };
 };
 
 export type ClaimPlanInputs = {
   bounds: ClaimBounds;
   candidates: ClaimCandidate[];
   histories: TargetHistory[];
+  withheldByChain: Partial<Record<number, bigint>>;
 };
 
 /** Everything the plan is built from, read fresh. */
 export const readClaimPlanInputs = async (account: Address): Promise<ClaimPlanInputs> => {
   const [bounds, candidates] = await Promise.all([readClaimBounds(), readClaimCandidates()]);
-  const histories = await readTargetHistories(candidates, bounds.epochCounter, account);
-  return { bounds, candidates, histories };
+  const { histories, withheldByChain } = await readTargetHistories(
+    candidates,
+    bounds.epochCounter,
+    account,
+  );
+  return { bounds, candidates, histories, withheldByChain };
 };

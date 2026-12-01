@@ -1,11 +1,6 @@
 import type { Hex } from 'viem';
 
-import {
-  buildClaimPlan,
-  cursorAfterStep,
-  type EpochEffect,
-  type TargetHistory,
-} from './historical-claim-plan';
+import { buildClaimPlan, type EpochEffect, type TargetHistory } from './historical-claim-plan';
 
 const T1 = `0x${'0'.repeat(24)}${'1'.repeat(40)}` as Hex;
 const T2 = `0x${'0'.repeat(24)}${'2'.repeat(40)}` as Hex;
@@ -284,7 +279,8 @@ describe('buildClaimPlan', () => {
     ]);
   });
 
-  it('marks an incomplete quote unverified and keeps the quoted value', () => {
+  // Regression (review B2): an incomplete quote never reaches the default send path.
+  it('keeps a target with an incomplete quote out of the plan, with its reason', () => {
     const result = plan([
       history({
         target: T1,
@@ -293,48 +289,139 @@ describe('buildClaimPlan', () => {
           [0, 0],
           [2, 0],
         ]),
-        incompleteReason: 'calculateStakingIncentives reverted for 3 epochs',
+        incompleteReason: 'calculateStakingIncentives reverted at epoch 42.',
+      }),
+      history({
+        target: T2,
+        epochs: effects(40, [
+          [1, 0],
+          [0, 0],
+          [0, 0],
+        ]),
       }),
     ]);
+    expect(result.steps.flatMap((s) => s.entries.map((e) => e.target))).toEqual([T2]);
+    expect(result.steps.every((s) => !s.isUnverified)).toBe(true);
     expect(result.isComplete).toBe(false);
-    expect(result.targets[0]).toMatchObject({
-      status: 'planned',
-      unverifiedReason: 'calculateStakingIncentives reverted for 3 epochs',
-    });
-    expect(result.steps).toHaveLength(2);
-  });
-
-  it('reports a target with no quote at all as unverified, not as zero-effect', () => {
-    const result = plan([history({ target: T1, epochs: [], incompleteReason: 'read failed' })]);
-    expect(result.targets[0]).toMatchObject({
+    expect(result.targets.find((t) => t.target === T1)).toMatchObject({
       status: 'unverified',
-      unverifiedReason: 'read failed',
+      stepCount: 0,
+      unverifiedReason: 'calculateStakingIncentives reverted at epoch 42.',
     });
-    expect(result.steps).toEqual([]);
-    expect(result.isComplete).toBe(false);
+    expect(result.incentive).toBe(OLAS);
   });
 
-  it('marks a window that runs past the quoted epochs as unverified', () => {
+  it('treats a quote shorter than the range as unverified even without a reason', () => {
+    const result = plan([history({ target: T1, bound: 44, epochs: effects(40, [[1, 0]]) })]);
+    expect(result.steps).toEqual([]);
+    expect(result.targets[0].unverifiedReason).toBe('Quoted 1 of 4 unprocessed epochs.');
+  });
+
+  // Regression (review B4): the final window ends at the last epoch with an effect.
+  it('shortens the final window instead of advancing past the last value', () => {
     const result = plan(
-      [history({ target: T1, bound: 44, epochs: effects(40, [[1, 0]]), incompleteReason: 'cut' })],
+      [
+        history({
+          target: T1,
+          bound: 46,
+          epochs: effects(40, [
+            [0, 0],
+            [0, 0],
+            [1, 0],
+            [0, 0],
+            [0, 0],
+            [0, 0],
+          ]),
+        }),
+      ],
       2,
     );
-    expect(result.steps[0].entries[0]).toMatchObject({
-      fromEpoch: 40,
-      toEpoch: 42,
-      isUnverified: true,
+    expect(
+      result.steps.map((s) => [s.numClaimedEpochs, s.entries[0].fromEpoch, s.entries[0].toEpoch]),
+    ).toEqual([
+      [2, 40, 42],
+      [1, 42, 43],
+    ]);
+  });
+
+  it('sends targets needing different final windows in separate transactions', () => {
+    const result = plan(
+      [
+        history({
+          target: T1,
+          bound: 44,
+          epochs: effects(40, [
+            [1, 0],
+            [0, 0],
+            [0, 0],
+            [1, 0],
+          ]),
+        }),
+        history({
+          target: T2,
+          bound: 44,
+          epochs: effects(40, [
+            [1, 0],
+            [0, 0],
+            [1, 0],
+            [0, 0],
+          ]),
+        }),
+      ],
+      3,
+    );
+    // Round 1: both need 3. Round 2: T1 needs 1 (epoch 43), T2 is done after epoch 42.
+    expect(result.steps.map((s) => [s.numClaimedEpochs, s.batch[1][0]])).toEqual([
+      [3, [T1, T2]],
+      [1, [T1]],
+    ]);
+  });
+
+  // Regression (review B3): withheld credit is an accounting return of the claim.
+  it('returns withheld OLAS per chain, consumed in step order', () => {
+    const result = buildClaimPlan({
+      histories: [
+        history({
+          target: T1,
+          epochs: effects(40, [
+            [3, 0],
+            [0, 0],
+            [4, 0],
+          ]),
+        }),
+      ],
+      maxNumClaimingEpochs: 1,
+      maxNumStakingTargets: 10,
+      withheldByChain: { 100: BigInt(5) * OLAS },
     });
-    expect(result.steps[0].isUnverified).toBe(true);
+    expect(result.steps.map((s) => s.withheldReturns)).toEqual([
+      [{ chainId: 100, amount: BigInt(3) * OLAS }],
+      [],
+      [{ chainId: 100, amount: BigInt(2) * OLAS }],
+    ]);
+    expect(result.withheldReturn).toBe(BigInt(5) * OLAS);
+  });
+
+  it('uses no withheld credit for a chain without one, or a step that pays nothing there', () => {
+    const result = buildClaimPlan({
+      histories: [
+        history({
+          target: T1,
+          epochs: effects(40, [
+            [0, 2],
+            [0, 0],
+            [3, 0],
+          ]),
+        }),
+      ],
+      maxNumClaimingEpochs: 1,
+      maxNumStakingTargets: 10,
+      withheldByChain: { 137: OLAS },
+    });
+    expect(result.withheldReturn).toBe(BigInt(0));
   });
 
   it.each([0, 1.5, Number.NaN])('rejects an invalid maxNumClaimingEpochs (%p)', (limit) => {
     expect(() => plan([], limit)).toThrow(/maxNumClaimingEpochs/);
-  });
-});
-
-describe('cursorAfterStep', () => {
-  it('moves the cursor by the window, bounded by the epoch bound', () => {
-    expect(cursorAfterStep(40, 43, 1)).toBe(41);
-    expect(cursorAfterStep(42, 43, 2)).toBe(43);
   });
 });

@@ -5,7 +5,8 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, renderHook, waitFor } from '@testing-library/react';
 import type { Address, Hex } from 'viem';
 
-import { governReducer, recordOwnClaims } from 'store/govern';
+import { governReducer, recordOwnClaims, setPendingClaim } from 'store/govern';
+import { nomineeKey } from 'common-util/functions/nominee-key';
 import type { EpochEffect } from 'common-util/functions/historical-claim-plan';
 import type { ClaimPlanInputs } from 'common-util/functions/historical-claim-reads';
 
@@ -16,6 +17,8 @@ const A = `0x${'0'.repeat(24)}${'a'.repeat(40)}` as Hex;
 const B = `0x${'0'.repeat(24)}${'b'.repeat(40)}` as Hex;
 const R = `0x${'0'.repeat(24)}${'c'.repeat(40)}` as Hex;
 const E = BigInt(10) ** BigInt(18);
+// Cursor and own-claim maps are keyed by nominee: chain and address together.
+const KA = nomineeKey(100, A);
 
 jest.mock('wagmi', () => ({ useAccount: () => ({ address: ACCOUNT }) }));
 const mockReadInputs = jest.fn();
@@ -44,6 +47,7 @@ const inputs = (
   { epochCounter = 43, maxNumClaimingEpochs = 1 } = {},
 ): ClaimPlanInputs => ({
   bounds: { epochCounter, maxNumClaimingEpochs, maxNumStakingTargets: 10 },
+  withheldByChain: {},
   candidates: targets.map((t) => ({
     target: t.target,
     chainId: 100,
@@ -124,7 +128,7 @@ describe('useClaimableNomineesBatches plan', () => {
   });
 
   it('does not show an epoch an own claim took when the read lags it', async () => {
-    store.dispatch(recordOwnClaims({ [A]: 41 }));
+    store.dispatch(recordOwnClaims({ [KA]: 41 }));
     mockReadInputs.mockResolvedValue(inputs([{ target: A, cursor: 40, values: [3, 0, 5] }]));
     const { result } = await setup();
 
@@ -132,18 +136,44 @@ describe('useClaimableNomineesBatches plan', () => {
     expect(result.current.plan?.incentive).toBe(BigInt(5) * E);
   });
 
-  it('gives the cursor a confirmed step moves to, capped at the bound', async () => {
-    mockReadInputs.mockResolvedValue(
-      inputs([
-        { target: A, cursor: 40, values: [1, 1, 1] },
-        { target: R, cursor: 39, values: [1], removedEpoch: 40 },
-      ]),
+  // Regression (review B7): a claim left by a reload is reconciled from fresh cursors.
+  it('settles a persisted claim once the loaded cursors show its window processed', async () => {
+    store.dispatch(
+      setPendingClaim({
+        account: ACCOUNT,
+        run: 1,
+        pending: { status: 'sending', claimedThrough: { [KA]: 41 } },
+      }),
     );
-    const { result } = await setup();
+    mockReadInputs.mockResolvedValue(inputs([{ target: A, cursor: 41, values: [0, 5] }]));
 
-    expect(
-      result.current.getClaimedThrough({ batch: [[100], [[A, R]]], numClaimedEpochs: 2 }),
-    ).toEqual({ [A]: 42, [R]: 40 });
+    await setup();
+
+    expect(store.getState().govern.pendingClaims[ACCOUNT]).toBeUndefined();
+    expect(store.getState().govern.ownClaimedThrough).toEqual({ [KA]: 41 });
+  });
+
+  it('keeps a persisted claim (and so refuses new ones) while its window is not processed', async () => {
+    store.dispatch(
+      setPendingClaim({
+        account: ACCOUNT,
+        run: 1,
+        pending: { status: 'unconfirmed', hash: '0xa', claimedThrough: { [KA]: 41 } },
+      }),
+    );
+    mockReadInputs.mockResolvedValue(inputs([{ target: A, cursor: 40, values: [3, 5] }]));
+
+    await setup();
+
+    expect(store.getState().govern.pendingClaims[ACCOUNT]).toHaveLength(1);
+  });
+
+  it('keeps the cursors of one address on two chains apart (review B5)', async () => {
+    store.dispatch(recordOwnClaims({ [nomineeKey(137, A)]: 42 }));
+    mockReadInputs.mockResolvedValue(inputs([{ target: A, cursor: 40, values: [3, 0, 5] }]));
+    const { result } = await setup();
+    // The chain-137 claim does not move the chain-100 nominee.
+    expect(firstEpochs(result)).toEqual([[A, 40]]);
   });
 });
 
@@ -196,7 +226,7 @@ describe('useClaimableNomineesBatches refetchClaimableBatches', () => {
   it('does not count a cursor moved by a recorded own claim as concurrent', async () => {
     mockReadInputs.mockResolvedValueOnce(inputs([{ target: A, cursor: 40, values: [0, 0, 5] }]));
     const { result } = await setup();
-    store.dispatch(recordOwnClaims({ [A]: 41 }));
+    store.dispatch(recordOwnClaims({ [KA]: 41 }));
     mockReadInputs.mockResolvedValueOnce(inputs([{ target: A, cursor: 41, values: [0, 5] }]));
 
     let refresh: Awaited<ReturnType<typeof result.current.refetchClaimableBatches>> | undefined;
@@ -211,7 +241,7 @@ describe('useClaimableNomineesBatches refetchClaimableBatches', () => {
   it('treats a read that lags an own claim as lagging, not as a claim, and keeps the claim', async () => {
     mockReadInputs.mockResolvedValueOnce(inputs([{ target: A, cursor: 40, values: [0, 0, 5] }]));
     const { result } = await setup();
-    store.dispatch(recordOwnClaims({ [A]: 41 }));
+    store.dispatch(recordOwnClaims({ [KA]: 41 }));
     mockReadInputs.mockResolvedValueOnce(inputs([{ target: A, cursor: 40, values: [0, 0, 5] }]));
 
     let refresh: Awaited<ReturnType<typeof result.current.refetchClaimableBatches>> | undefined;
@@ -220,7 +250,7 @@ describe('useClaimableNomineesBatches refetchClaimableBatches', () => {
     });
     expect(refresh?.change).toBe('own-claims');
     expect(refresh?.steps[0].entries[0].fromEpoch).toBe(41);
-    expect(store.getState().govern.ownClaimedThrough).toEqual({ [A]: 41 });
+    expect(store.getState().govern.ownClaimedThrough).toEqual({ [KA]: 41 });
   });
 
   it('throws on a failed refresh instead of returning an empty plan', async () => {

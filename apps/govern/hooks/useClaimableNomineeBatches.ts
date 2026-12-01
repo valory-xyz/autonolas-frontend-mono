@@ -1,22 +1,20 @@
 import { useEffect, useMemo, useCallback, useRef, useState } from 'react';
 import { useStore } from 'react-redux';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import type { Address, Hex } from 'viem';
 import { useAccount } from 'wagmi';
 
-import { pruneOwnClaims } from 'store/govern';
+import { pruneOwnClaims, reconcilePendingClaims } from 'store/govern';
 import { type RootState, useAppDispatch } from 'store/index';
 import { getErrorMessage } from 'libs/util-functions/src';
 
 import {
   type ClaimableBatchesRefresh,
-  type ClaimStep,
   type Cursors,
   getCursorChange,
-  claimedThroughOf,
   getExpectedCursors,
   getRefreshChange,
 } from 'common-util/functions/claim-batches';
+import { type NomineeKey, nomineeKey } from 'common-util/functions/nominee-key';
 import {
   buildClaimPlan,
   type ClaimPlan,
@@ -24,20 +22,17 @@ import {
   type TargetHistory,
 } from 'common-util/functions/historical-claim-plan';
 import {
-  boundOf,
   type ClaimPlanInputs,
   readClaimPlanInputs,
 } from 'common-util/functions/historical-claim-reads';
 
 export const CLAIM_PLAN_QUERY_KEY = ['govern', 'historical-claim-plan'] as const;
 
-const cursorsOf = (inputs: ClaimPlanInputs): Record<Address, number> =>
-  Object.fromEntries(inputs.candidates.map((c) => [c.target, c.cursor]));
-
-const boundsOf = (inputs: ClaimPlanInputs): Partial<Record<Hex, number>> =>
+/** Cursors keyed by chain and address together: one staking address on two chains is two. */
+const cursorsOf = (inputs: ClaimPlanInputs): Record<NomineeKey, number> =>
   Object.fromEntries(
-    inputs.candidates.map((c) => [c.target, boundOf(c, inputs.bounds.epochCounter)]),
-  );
+    inputs.candidates.map((c) => [nomineeKey(c.chainId, c.target), c.cursor]),
+  ) as Record<NomineeKey, number>;
 
 /**
  * Starts each history at the cursor this user's own confirmed claims moved it to. A read can lag
@@ -45,7 +40,8 @@ const boundsOf = (inputs: ClaimPlanInputs): Partial<Record<Hex, number>> =>
  */
 const applyOwnClaims = (histories: TargetHistory[], own: Cursors): TargetHistory[] =>
   histories.map((history) => {
-    const expected = Math.max(history.cursor, own[history.target as Address] ?? history.cursor);
+    const ownThrough = own[nomineeKey(history.chainId, history.target)];
+    const expected = Math.max(history.cursor, ownThrough ?? history.cursor);
     if (expected === history.cursor) return history;
     return {
       ...history,
@@ -59,6 +55,7 @@ export const buildPlanFromInputs = (inputs: ClaimPlanInputs, own: Cursors): Clai
     histories: applyOwnClaims(inputs.histories, own),
     maxNumClaimingEpochs: inputs.bounds.maxNumClaimingEpochs,
     maxNumStakingTargets: inputs.bounds.maxNumStakingTargets,
+    withheldByChain: inputs.withheldByChain,
   });
 
 /**
@@ -133,16 +130,12 @@ export const useClaimableNomineesBatches = () => {
   const builtFrom = useRef(inputs ?? null);
   builtFrom.current = inputs ?? null;
 
-  /** See `claimedThroughOf`; taken when a claim is sent, from the cursors it was planned on. */
-  const getClaimedThrough = useCallback(
-    (step: Pick<ClaimStep, 'batch' | 'numClaimedEpochs'>): Cursors => {
-      const built = builtFrom.current;
-      if (!built) return {};
-      const expected = getExpectedCursors(cursorsOf(built), readOwnClaims());
-      return claimedThroughOf(expected, boundsOf(built), step);
-    },
-    [readOwnClaims],
-  );
+  // A claim sent before a reload (or whose receipt was never seen) is settled once fresh cursors
+  // show its windows processed; until then it keeps further claims refused.
+  useEffect(() => {
+    if (account && inputs)
+      dispatch(reconcilePendingClaims({ account, cursors: cursorsOf(inputs) }));
+  }, [account, inputs, dispatch]);
 
   /**
    * Re-reads the limits, the cursors and the historical quotes, and rebuilds the plan. Throws
@@ -163,6 +156,7 @@ export const useClaimableNomineesBatches = () => {
     );
     builtFrom.current = fresh;
     queryClient.setQueryData(queryKey, fresh);
+    dispatch(reconcilePendingClaims({ account, cursors: freshCursors }));
     dispatch(pruneOwnClaims(freshCursors));
     setRefreshCount((count) => count + 1);
     return { steps: buildPlanFromInputs(fresh, readOwnClaims()).steps, change };
@@ -173,7 +167,6 @@ export const useClaimableNomineesBatches = () => {
     bounds: inputs?.bounds ?? null,
     nomineesToClaimBatches: plan?.steps ?? [],
     claimableBatchesError,
-    getClaimedThrough,
     isLoadingClaimableBatches: isLoading,
     clearClaimableBatches,
     refetchClaimableBatches,

@@ -21,8 +21,14 @@ import type { ClaimBatch } from './staking-incentives-claim';
  * - A target is planned up to its last epoch with an effect. Earlier epochs without one are kept,
  *   because the cursor must pass them; epochs after it are left out (no trailing cleanup).
  * - A target with no effect in any epoch is left out (a wholly zero-effect range).
- * - Steps run in cursor order: step `r` advances every planned target by one window.
- * - A quote that does not cover the whole range is kept but marked unverified.
+ * - Steps run in cursor order: step `r` advances every planned target by one window. A target's
+ *   final window is shortened to end at its last epoch with an effect, so a claim never advances
+ *   a cursor past epochs nobody needs processed; targets that need different final windows go in
+ *   different transactions (each transaction has one `numClaimedEpochs`).
+ * - A target whose quote does not cover its whole range is unverified: it is shown, with the
+ *   reason, but never planned, so no step in the default send path rests on an incomplete quote.
+ * - Withheld OLAS a chain holds covers that chain's incentives first; the covered part is
+ *   returned to staking inflation (`_calculateStakingIncentivesBatch`), step by step in order.
  */
 
 export type EpochEffect = {
@@ -68,7 +74,11 @@ export type PlanStep = {
   batch: ClaimBatch;
   entries: PlanEntry[];
   incentive: bigint;
+  /** Returned by the epochs' own calculation (weights below threshold, caps, zero weight). */
   returnAmount: bigint;
+  /** Withheld OLAS used per chain, which the Dispenser also returns to staking inflation. */
+  withheldReturns: { chainId: number; amount: bigint }[];
+  withheldReturn: bigint;
   isUnverified: boolean;
 };
 
@@ -100,6 +110,7 @@ export type ClaimPlan = {
   targets: TargetPlan[];
   incentive: bigint;
   returnAmount: bigint;
+  withheldReturn: bigint;
   /** False when any planned window or any skipped target rests on an incomplete quote. */
   isComplete: boolean;
   maxNumClaimingEpochs: number;
@@ -110,6 +121,8 @@ type BuildClaimPlanParams = {
   histories: TargetHistory[];
   maxNumClaimingEpochs: number;
   maxNumStakingTargets: number;
+  /** `mapChainIdWithheldAmounts` per chain, read with the cursors. */
+  withheldByChain?: Partial<Record<number, bigint>>;
 };
 
 const ZERO = BigInt(0);
@@ -149,39 +162,58 @@ type Draft = {
   stepCount: number;
 };
 
-/** Orders active targets into transactions for each step: chains ascending, targets ascending. */
-const scheduleSteps = (drafts: Draft[], window: number, perChain: number) => {
+type Scheduled = {
+  numClaimedEpochs: number;
+  drafts: Draft[];
+  windows: { fromEpoch: number; toEpoch: number }[];
+};
+
+/** Epochs `draft` needs processed in `round`: a full window, or what is left in its last one. */
+const needIn = (draft: Draft, round: number, window: number) =>
+  Math.min(window, draft.lastIndex + 1 - round * window);
+
+/**
+ * Orders active targets into transactions for each round: grouped by the window they need
+ * (largest first), then chains ascending and targets ascending, at most `perChain` per chain.
+ */
+const scheduleSteps = (drafts: Draft[], window: number, perChain: number): Scheduled[] => {
   const maxSteps = Math.max(0, ...drafts.map((d) => d.stepCount));
-  const scheduled: { round: number; drafts: Draft[] }[] = [];
+  const scheduled: Scheduled[] = [];
   for (let round = 0; round < maxSteps; round++) {
-    const byChain = new Map<number, Draft[]>();
-    drafts
-      .filter((d) => d.stepCount > round)
-      .forEach((d) => {
-        byChain.set(d.history.chainId, [...(byChain.get(d.history.chainId) ?? []), d]);
-      });
-    const chainIds = [...byChain.keys()].sort((a, b) => a - b);
-    chainIds.forEach((chainId) =>
-      byChain.get(chainId)?.sort((a, b) => compareTargets(a.history.target, b.history.target)),
-    );
-    const chunkCount = Math.max(
-      ...chainIds.map((chainId) => Math.ceil((byChain.get(chainId)?.length ?? 0) / perChain)),
-    );
-    for (let chunk = 0; chunk < chunkCount; chunk++) {
-      const inTx = chainIds.flatMap(
-        (chainId) => byChain.get(chainId)?.slice(chunk * perChain, (chunk + 1) * perChain) ?? [],
+    const active = drafts.filter((d) => d.stepCount > round);
+    const needs = [...new Set(active.map((d) => needIn(d, round, window)))].sort((a, b) => b - a);
+    needs.forEach((need) => {
+      const byChain = new Map<number, Draft[]>();
+      active
+        .filter((d) => needIn(d, round, window) === need)
+        .forEach((d) => {
+          byChain.set(d.history.chainId, [...(byChain.get(d.history.chainId) ?? []), d]);
+        });
+      const chainIds = [...byChain.keys()].sort((a, b) => a - b);
+      chainIds.forEach((chainId) =>
+        byChain.get(chainId)?.sort((a, b) => compareTargets(a.history.target, b.history.target)),
       );
-      if (inTx.length > 0) scheduled.push({ round, drafts: inTx });
-    }
+      const chunkCount = Math.max(
+        ...chainIds.map((chainId) => Math.ceil((byChain.get(chainId)?.length ?? 0) / perChain)),
+      );
+      for (let chunk = 0; chunk < chunkCount; chunk++) {
+        const inTx = chainIds.flatMap(
+          (chainId) => byChain.get(chainId)?.slice(chunk * perChain, (chunk + 1) * perChain) ?? [],
+        );
+        if (inTx.length === 0) continue;
+        scheduled.push({
+          numClaimedEpochs: need,
+          drafts: inTx,
+          // Every earlier round processed a full window, so this one starts `round` windows in.
+          windows: inTx.map((d) => {
+            const fromEpoch = d.history.cursor + round * window;
+            return { fromEpoch, toEpoch: Math.min(fromEpoch + need, d.history.bound) };
+          }),
+        });
+      }
+    });
   }
-  return scheduled.map(({ round, drafts: inTx }) => ({
-    round,
-    drafts: inTx,
-    windows: inTx.map((d) => {
-      const fromEpoch = d.history.cursor + round * window;
-      return { fromEpoch, toEpoch: Math.min(fromEpoch + window, d.history.bound) };
-    }),
-  }));
+  return scheduled;
 };
 
 const draftsFor = (histories: TargetHistory[], owners: Map<number, string>, window: number) =>
@@ -233,21 +265,29 @@ const assignZeroWeightOwners = (histories: TargetHistory[], window: number, perC
 const sumWindow = (epochs: EpochEffect[], cursor: number, fromEpoch: number, toEpoch: number) => {
   let incentive = ZERO;
   let returnAmount = ZERO;
-  let quoted = 0;
   for (let epoch = fromEpoch; epoch < toEpoch; epoch++) {
     const effect = epochs[epoch - cursor];
     if (!effect) continue;
-    quoted += 1;
     incentive += effect.incentive;
     returnAmount += effect.returnAmount;
   }
-  return { incentive, returnAmount, isUnverified: quoted < toEpoch - fromEpoch };
+  return { incentive, returnAmount };
+};
+
+const unverifiedReasonOf = (history: TargetHistory) => {
+  const fullRange = history.bound - history.cursor;
+  if (history.epochs.length >= fullRange && !history.incompleteReason) return null;
+  return (
+    history.incompleteReason ??
+    `Quoted ${history.epochs.length} of ${fullRange} unprocessed epochs.`
+  );
 };
 
 export const buildClaimPlan = ({
   histories,
   maxNumClaimingEpochs,
   maxNumStakingTargets,
+  withheldByChain = {},
 }: BuildClaimPlanParams): ClaimPlan => {
   if (!Number.isInteger(maxNumClaimingEpochs) || maxNumClaimingEpochs < 1) {
     throw new Error(`maxNumClaimingEpochs must be a positive integer, got ${maxNumClaimingEpochs}`);
@@ -257,12 +297,34 @@ export const buildClaimPlan = ({
   }
   const window = maxNumClaimingEpochs;
   const claimable = histories.filter((h) => h.cursor > 0 && h.cursor < h.bound);
+  const unverified = new Map<TargetHistory, string>();
+  claimable.forEach((h) => {
+    const reason = unverifiedReasonOf(h);
+    if (reason) unverified.set(h, reason);
+  });
 
-  const { owners, converged } = assignZeroWeightOwners(claimable, window, maxNumStakingTargets);
-  const drafts = draftsFor(claimable, owners, window);
+  let verified = claimable.filter((h) => !unverified.has(h));
+  let assignment = assignZeroWeightOwners(verified, window, maxNumStakingTargets);
+  if (!assignment.converged) {
+    // Which claim returns a shared zero-weight epoch could not be settled: those targets are not
+    // planned, so every planned return is one the contract will make.
+    verified.forEach((h) => {
+      if (h.epochs.some((e) => e.zeroWeight)) {
+        unverified.set(h, 'Which claim returns a shared zero-weight epoch could not be settled.');
+      }
+    });
+    verified = verified.filter((h) => !unverified.has(h));
+    assignment = assignZeroWeightOwners(verified, window, maxNumStakingTargets);
+  }
+  const drafts = draftsFor(verified, assignment.owners, window);
   const scheduled = scheduleSteps(drafts, window, maxNumStakingTargets);
 
-  const steps: PlanStep[] = scheduled.map(({ drafts: inTx, windows }) => {
+  // Withheld OLAS per chain, consumed in step order as the Dispenser does.
+  const withheldLeft = new Map<number, bigint>(
+    Object.entries(withheldByChain).map(([chainId, amount]) => [Number(chainId), amount ?? ZERO]),
+  );
+
+  const steps: PlanStep[] = scheduled.map(({ numClaimedEpochs, drafts: inTx, windows }) => {
     const entries = inTx.map((draft, i): PlanEntry => {
       const { fromEpoch, toEpoch } = windows[i];
       const sum = sumWindow(draft.epochs, draft.history.cursor, fromEpoch, toEpoch);
@@ -273,6 +335,7 @@ export const buildClaimPlan = ({
         toEpoch,
         ...sum,
         isCursorAdvanceOnly: !hasEffect(sum.incentive, sum.returnAmount),
+        isUnverified: false,
       };
     });
     const chainIds = [...new Set(entries.map((e) => e.chainId))];
@@ -280,44 +343,44 @@ export const buildClaimPlan = ({
       chainIds,
       chainIds.map((chainId) => entries.filter((e) => e.chainId === chainId).map((e) => e.target)),
     ];
+    const withheldReturns = chainIds.flatMap((chainId) => {
+      const chainIncentive = entries
+        .filter((e) => e.chainId === chainId)
+        .reduce((sum, e) => sum + e.incentive, ZERO);
+      const left = withheldLeft.get(chainId) ?? ZERO;
+      const used = chainIncentive < left ? chainIncentive : left;
+      if (used === ZERO) return [];
+      withheldLeft.set(chainId, left - used);
+      return [{ chainId, amount: used }];
+    });
     return {
-      numClaimedEpochs: window,
+      numClaimedEpochs,
       batch,
       entries,
       incentive: entries.reduce((s, e) => s + e.incentive, ZERO),
       returnAmount: entries.reduce((s, e) => s + e.returnAmount, ZERO),
-      isUnverified: entries.some((e) => e.isUnverified),
+      withheldReturns,
+      withheldReturn: withheldReturns.reduce((s, w) => s + w.amount, ZERO),
+      isUnverified: false,
     };
   });
 
-  const targets: TargetPlan[] = drafts.map((draft) => {
+  const plannedTargets: TargetPlan[] = drafts.map((draft) => {
     const { history, epochs, lastIndex, stepCount } = draft;
-    const fullRange = history.bound - history.cursor;
-    const isIncomplete = history.epochs.length < fullRange;
     const sharedRefundEpochs = history.epochs
       .filter((e, i) => e.zeroWeight && !hasEffect(epochs[i].incentive, epochs[i].returnAmount))
       .map((e) => e.epoch);
     const planned = epochs.slice(0, lastIndex + 1);
-    const plannedSteps = steps.flatMap((s) =>
+    const plannedEntries = steps.flatMap((s) =>
       s.entries.filter((e) => e.target === history.target && e.chainId === history.chainId),
     );
-    const status: TargetPlanStatus =
-      lastIndex >= 0 ? 'planned' : isIncomplete ? 'unverified' : 'no-effect';
-    let unverifiedReason: string | null = null;
-    if (isIncomplete) {
-      unverifiedReason =
-        history.incompleteReason ??
-        `Quoted ${history.epochs.length} of ${fullRange} unprocessed epochs.`;
-    } else if (!converged && sharedRefundEpochs.length > 0) {
-      unverifiedReason = 'Which claim returns a shared zero-weight epoch could not be settled.';
-    }
     return {
       target: history.target,
       chainId: history.chainId,
       cursor: history.cursor,
       bound: history.bound,
       removedEpoch: history.removedEpoch,
-      status,
+      status: lastIndex >= 0 ? 'planned' : 'no-effect',
       lastEffectEpoch: lastIndex >= 0 ? history.cursor + lastIndex : null,
       advanceOnlyEpochs: planned
         .filter((e) => !hasEffect(e.incentive, e.returnAmount))
@@ -327,23 +390,36 @@ export const buildClaimPlan = ({
         .map((e) => e.epoch),
       sharedRefundEpochs,
       stepCount,
-      incentive: plannedSteps.reduce((s, e) => s + e.incentive, ZERO),
-      returnAmount: plannedSteps.reduce((s, e) => s + e.returnAmount, ZERO),
-      unverifiedReason,
+      incentive: plannedEntries.reduce((s, e) => s + e.incentive, ZERO),
+      returnAmount: plannedEntries.reduce((s, e) => s + e.returnAmount, ZERO),
+      unverifiedReason: null,
     };
   });
+  const unverifiedTargets: TargetPlan[] = [...unverified].map(([history, reason]) => ({
+    target: history.target,
+    chainId: history.chainId,
+    cursor: history.cursor,
+    bound: history.bound,
+    removedEpoch: history.removedEpoch,
+    status: 'unverified',
+    lastEffectEpoch: null,
+    advanceOnlyEpochs: [],
+    effectEpochs: [],
+    sharedRefundEpochs: [],
+    stepCount: 0,
+    incentive: ZERO,
+    returnAmount: ZERO,
+    unverifiedReason: reason,
+  }));
 
   return {
     steps,
-    targets,
+    targets: [...plannedTargets, ...unverifiedTargets],
     incentive: steps.reduce((s, step) => s + step.incentive, ZERO),
     returnAmount: steps.reduce((s, step) => s + step.returnAmount, ZERO),
-    isComplete: targets.every((t) => t.unverifiedReason === null),
+    withheldReturn: steps.reduce((s, step) => s + step.withheldReturn, ZERO),
+    isComplete: unverifiedTargets.length === 0,
     maxNumClaimingEpochs,
     maxNumStakingTargets,
   };
 };
-
-/** The cursor a confirmed step moves `target` to. */
-export const cursorAfterStep = (cursor: number, bound: number, numClaimedEpochs: number) =>
-  Math.min(cursor + numClaimedEpochs, bound);

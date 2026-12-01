@@ -50,6 +50,7 @@ jest.mock('hooks/useRetain', () => ({
       canDismissPendingRetain: false,
       dismissPendingRetain: jest.fn(),
       buttonState: 'idle',
+      revision: null,
       ...mockHook.current,
     };
   },
@@ -100,6 +101,19 @@ describe('<RetainModal />', () => {
     expect(screen.getByRole('button', { name: RETAIN_BUTTON })).toBeDisabled();
   });
 
+  it('shows what changed when the recheck before dispatch revised the preview (review B6)', () => {
+    mockHook.current = {
+      revision: {
+        before: { fromEpoch: 50, toEpoch: 51, expectedReturn: BigInt(25) * E },
+        after: { fromEpoch: 51, toEpoch: 52, expectedReturn: BigInt(10) * E },
+      },
+    };
+    render(<RetainModal onClose={jest.fn()} />);
+    expect(screen.getByTestId('retain-revision')).toHaveTextContent(
+      'Shown: epoch 50, 25 OLAS. Now: epoch 51, 10 OLAS. Nothing was sent; review the revised preview below.',
+    );
+  });
+
   it('keeps the button loading while a retain is pending, and offers dismissal', () => {
     const dismissPendingRetain = jest.fn();
     mockHook.current = {
@@ -116,19 +130,45 @@ describe('<RetainModal />', () => {
 });
 
 describe('notifyRetainNotice', () => {
-  it('reports the returned amount of a confirmed retain', () => {
-    notifyRetainNotice({ kind: 'confirmed', hash: '0x1', returned: BigInt(3) * E });
+  const confirmed = {
+    kind: 'confirmed' as const,
+    hash: '0x1' as const,
+    returned: BigInt(3) * E,
+    expected: BigInt(3) * E,
+    expectedToEpoch: 52,
+    cursorAfter: 52,
+    matches: true,
+  };
+
+  it('reports a confirmed retain that matched its preview as a success', () => {
+    notifyRetainNotice(confirmed);
     expect(notifySuccess).toHaveBeenCalledWith(
       'Retain confirmed',
-      '3 OLAS returned to staking inflation.',
+      '3 OLAS returned to staking inflation, as previewed.',
+    );
+  });
+
+  it('warns about a confirmed retain that did not match its preview (review B6)', () => {
+    notifyRetainNotice({ ...confirmed, returned: E, cursorAfter: 51, matches: false });
+    expect(notifyWarning).toHaveBeenCalledWith(
+      'Retain confirmed, but not as previewed',
+      'Transaction 0x1: returned 1 OLAS (expected 3 OLAS); the cursor is at 51 (expected at least 52).',
     );
   });
 
   it('says nothing was sent when the preview changed', () => {
-    notifyRetainNotice({ kind: 'preview-changed' });
+    notifyRetainNotice({ kind: 'preview-changed', before: null, after: null });
     expect(notifyWarning).toHaveBeenCalledWith(
       'The retainer changed while preparing',
-      'Nothing was sent. The preview has been refreshed; review it and retain again.',
+      'Nothing was sent. The revised preview is shown; review it and retain again.',
+    );
+  });
+
+  it('says an earlier retain was settled from the cursor (review B7)', () => {
+    notifyRetainNotice({ kind: 'reconciled-by-cursor', toEpoch: 52 });
+    expect(notifyWarning).toHaveBeenCalledWith(
+      'An earlier retain was settled',
+      'Its receipt was not found, but epochs up to 51 are now processed. Retain is available again.',
     );
   });
 });

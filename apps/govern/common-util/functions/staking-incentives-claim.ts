@@ -1,4 +1,4 @@
-import { readContracts, simulateContract } from '@wagmi/core';
+import { estimateFeesPerGas, readContracts, simulateContract } from '@wagmi/core';
 import {
   type Address,
   type Hex,
@@ -14,7 +14,7 @@ import {
 } from 'viem';
 import { mainnet } from 'viem/chains';
 
-import { DISPENSER, VOTE_WEIGHTING } from 'libs/util-contracts/src/lib/abiAndAddresses';
+import { DISPENSER, TOKENOMICS, VOTE_WEIGHTING } from 'libs/util-contracts/src/lib/abiAndAddresses';
 import {
   getErrorMessage,
   findContractRevert,
@@ -26,6 +26,7 @@ import { estimateGasWithBuffer } from 'libs/util-functions/src/lib/estimateGasWi
 import { MAINNET_CHAIN_ID } from 'common-util/constants/chains';
 import { DISPENSER_ADDRESS, VOTE_WEIGHTING_ADDRESS } from 'common-util/constants/addresses';
 import { wagmiConfig } from 'common-util/config/wagmi';
+import { getNomineeHash } from 'common-util/functions/nominee-hash';
 
 import { getArbitrumBridgePayload, isOrbitChainId } from './arbitrum-bridge';
 
@@ -37,6 +38,13 @@ export type ChainClaimQuote = {
   targets: Hex[];
   /** Checkpoint-aware, rounded to the processor's bridging decimals. */
   incentives: bigint[];
+  /** Per target: returned to inflation by its epochs, shared zero-weight refunds counted once. */
+  returns: bigint[];
+  /** Per target: the cursor at the quote, and where the claim moves it (exclusive). */
+  fromEpochs: number[];
+  toEpochs: number[];
+  /** Withheld OLAS this chain's incentives use, which the Dispenser returns to inflation. */
+  withheldUsed: bigint;
 } & (
   | { sendsMessage: false; value: 0n; bridgePayload: '0x' }
   | { sendsMessage: true; value: bigint; bridgePayload: Hex }
@@ -48,9 +56,11 @@ export type ClaimError =
   | { kind: 'wallet-rejected' }
   | { kind: 'reverted-after-simulation' }
   | { kind: 'quote-changed' }
+  | { kind: 'confirmation-required' }
   | { kind: 'other'; message: string };
 
 const MULTICALL3_ADDRESS = mainnet.contracts.multicall3.address;
+const TOKENOMICS_ADDRESS = (TOKENOMICS.addresses as Record<number, Address>)[mainnet.id];
 const DEPOSIT_PROCESSOR_ABI = parseAbi(['function getBridgingDecimals() view returns (uint256)']);
 const CHECKPOINT_NOMINEE_ABI = parseAbi([
   'function checkpointNominee(bytes32 account, uint256 chainId)',
@@ -133,19 +143,37 @@ export const readChainStates = async (chainIds: number[]): Promise<ChainState[]>
   }));
 };
 
+type TargetQuote = {
+  incentive: bigint;
+  returnAmount: bigint;
+  fromEpoch: number;
+  toEpoch: number;
+  zeroWeightEpochs: number[];
+};
+
 /**
- * Reads every target's incentive exactly as the claim will compute it: one Multicall3 `eth_call`
- * checkpoints each nominee in VoteWeighting and then calls `Dispenser.calculateStakingIncentives`,
- * in the order the Dispenser does, so the checkpoints are visible to the calculations.
+ * Reads every target exactly as the claim will compute it: one Multicall3 `eth_call` reads each
+ * cursor, checkpoints each nominee in VoteWeighting and then calls
+ * `Dispenser.calculateStakingIncentives`, in the order the Dispenser does, so the checkpoints are
+ * visible to the calculations.
  */
-const readIncentives = async (
+const readTargetQuotes = async (
   [chainIds, stakingTargets]: ClaimBatch,
   states: ChainState[],
   account: Address,
   numClaimedEpochs: bigint,
-): Promise<bigint[][]> => {
+): Promise<TargetQuote[][]> => {
   const calls = chainIds.flatMap((chainId, i) =>
     stakingTargets[i].flatMap((target) => [
+      {
+        target: DISPENSER_ADDRESS,
+        allowFailure: true,
+        callData: encodeFunctionData({
+          abi: DISPENSER.abi,
+          functionName: 'mapLastClaimedStakingEpochs',
+          args: [getNomineeHash(target, chainId) as Hex],
+        }),
+      },
       {
         target: VOTE_WEIGHTING_ADDRESS,
         allowFailure: true,
@@ -180,9 +208,13 @@ const readIncentives = async (
   let callIndex = 0;
   return stakingTargets.map((targets, i) =>
     targets.map((target) => {
-      const checkpoint = callResults[callIndex];
-      const calculation = callResults[callIndex + 1];
-      callIndex += 2;
+      const [cursorRead, checkpoint, calculation] = callResults.slice(callIndex, callIndex + 3);
+      callIndex += 3;
+      if (!cursorRead.success) {
+        throw new Error(
+          `Could not read the cursor of staking target ${target} on chain ${chainIds[i]}`,
+        );
+      }
       if (!checkpoint.success) {
         const reason = decodeCallRevert(VOTE_WEIGHTING.abi, checkpoint.returnData);
         throw new QuoteCallRevertedError('checkpointNominee', target, chainIds[i], reason);
@@ -191,14 +223,62 @@ const readIncentives = async (
         const reason = decodeCallRevert(DISPENSER.abi, calculation.returnData);
         throw new QuoteCallRevertedError('calculateStakingIncentives', target, chainIds[i], reason);
       }
-      const [totalStakingIncentive] = decodeFunctionResult({
+      const fromEpoch = Number(
+        decodeFunctionResult({
+          abi: DISPENSER.abi,
+          functionName: 'mapLastClaimedStakingEpochs',
+          data: cursorRead.returnData,
+        }),
+      );
+      const [incentive, returnAmount, lastClaimedEpoch, , zeroWeightEpochs] = decodeFunctionResult({
         abi: DISPENSER.abi,
         functionName: 'calculateStakingIncentives',
         data: calculation.returnData,
       });
-      return totalStakingIncentive;
+      return {
+        incentive,
+        returnAmount,
+        fromEpoch,
+        toEpoch: Number(lastClaimedEpoch),
+        zeroWeightEpochs: zeroWeightEpochs.filter((e) => e !== BigInt(0)).map(Number),
+      };
     }),
   );
+};
+
+/**
+ * A batch claim marks each zero-weight epoch refunded before the next target is calculated, so
+ * only the first target (in chain, then target, order) returns it; the view quotes above count it
+ * for every target. The duplicates' amounts are read and taken off, as the contract would.
+ */
+const dedupeZeroWeightReturns = async (quotes: TargetQuote[][]) => {
+  const seen = new Set<number>();
+  const duplicates: { chain: number; target: number; epoch: number }[] = [];
+  quotes.forEach((chain, c) =>
+    chain.forEach((quote, t) =>
+      quote.zeroWeightEpochs.forEach((epoch) => {
+        if (seen.has(epoch)) duplicates.push({ chain: c, target: t, epoch });
+        else seen.add(epoch);
+      }),
+    ),
+  );
+  if (duplicates.length === 0) return quotes;
+  const points = await readContracts(wagmiConfig, {
+    allowFailure: false,
+    contracts: duplicates.map(({ epoch }) => ({
+      address: TOKENOMICS_ADDRESS,
+      abi: TOKENOMICS.abi,
+      chainId: MAINNET_CHAIN_ID,
+      functionName: 'mapEpochStakingPoints' as const,
+      args: [BigInt(epoch)] as const,
+    })),
+  });
+  const next = quotes.map((chain) => chain.map((quote) => ({ ...quote })));
+  duplicates.forEach(({ chain, target }, i) => {
+    const [stakingIncentive] = points[i] as readonly [bigint, ...unknown[]];
+    next[chain][target].returnAmount -= BigInt(stakingIncentive);
+  });
+  return next;
 };
 
 /**
@@ -213,7 +293,10 @@ export const quoteChainClaims = async (
 ): Promise<ChainClaimQuote[]> => {
   const [chainIds, stakingTargets] = batch;
   const states = await readChainStates(chainIds);
-  const incentives = await readIncentives(batch, states, account, numClaimedEpochs);
+  const targetQuotes = await dedupeZeroWeightReturns(
+    await readTargetQuotes(batch, states, account, numClaimedEpochs),
+  );
+  const incentives = targetQuotes.map((chain) => chain.map((q) => q.incentive));
 
   return Promise.all(
     chainIds.map(async (chainId, i): Promise<ChainClaimQuote> => {
@@ -221,7 +304,17 @@ export const quoteChainClaims = async (
       const sending = targets
         .map((target, j) => ({ target, amount: incentives[i][j] }))
         .filter(({ amount }) => amount > BigInt(0));
-      const base = { chainId, targets, incentives: incentives[i] };
+      const chainIncentive = incentives[i].reduce((sum, incentive) => sum + incentive, BigInt(0));
+      const base = {
+        chainId,
+        targets,
+        incentives: incentives[i],
+        returns: targetQuotes[i].map((q) => q.returnAmount),
+        fromEpochs: targetQuotes[i].map((q) => q.fromEpoch),
+        toEpochs: targetQuotes[i].map((q) => q.toEpoch),
+        withheldUsed:
+          chainIncentive < states[i].withheldAmount ? chainIncentive : states[i].withheldAmount,
+      };
       if (sending.length === 0) {
         return { ...base, sendsMessage: false, value: 0n, bridgePayload: '0x' };
       }
@@ -281,7 +374,29 @@ export const prepareClaim = async (
   };
   const { request } = await simulateContract(wagmiConfig, params);
   const gas = await estimateGasWithBuffer(wagmiConfig, params);
-  return { quotes, batch, request: { ...request, gas } };
+  // An upper bound for the gas fee, shown before signing; the wallet sets the final fee.
+  const maxFeePerGas = await estimateFeesPerGas(wagmiConfig, { chainId: MAINNET_CHAIN_ID })
+    .then((fees) => fees.maxFeePerGas ?? null)
+    .catch((error: unknown) => {
+      console.error('Could not estimate the gas fee', error);
+      return null;
+    });
+  const fees: PreparedFees = {
+    value: params.value,
+    gas,
+    maxFeePerGas,
+    maxGasCost: maxFeePerGas === null ? null : gas * maxFeePerGas,
+  };
+  return { quotes, batch, numClaimedEpochs, fees, request: { ...request, gas } };
+};
+
+export type PreparedFees = {
+  /** ETH attached for Orbit bridge messages (and fresh-OLAS token bridging). */
+  value: bigint;
+  gas: bigint;
+  maxFeePerGas: bigint | null;
+  /** `gas × maxFeePerGas`; null when the fee could not be estimated. */
+  maxGasCost: bigint | null;
 };
 
 /** A contract revert, as opposed to an RPC, network or wallet failure. */

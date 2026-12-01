@@ -29,9 +29,11 @@ import {
 
 const mockReadContracts = jest.fn();
 const mockSimulateContract = jest.fn();
+const mockEstimateFeesPerGas = jest.fn();
 jest.mock('@wagmi/core', () => ({
   readContracts: (...args: unknown[]) => mockReadContracts(...args),
   simulateContract: (...args: unknown[]) => mockSimulateContract(...args),
+  estimateFeesPerGas: (...args: unknown[]) => mockEstimateFeesPerGas(...args),
 }));
 jest.mock('common-util/config/wagmi', () => ({ wagmiConfig: {} }));
 const mockEstimateGas = jest.fn();
@@ -65,14 +67,28 @@ const CHECKPOINT_ABI = parseAbi(['function checkpointNominee(bytes32 account, ui
 type ChainSetup = { processor?: Address; withheld?: bigint; bridgingDecimals?: bigint };
 
 /** A successful `calculateStakingIncentives` sub-call answering `incentive`. */
-const calculatedResult = (incentive: bigint) => ({
+const calculatedResult = (
+  incentive: bigint,
+  returnAmount = ZERO,
+  zeroWeightEpochs: bigint[] = [],
+) => ({
   success: true,
   returnData: encodeFunctionResult({
     abi: DISPENSER.abi,
     functionName: 'calculateStakingIncentives',
-    result: [incentive, ZERO, BigInt(5), target(0), []],
+    result: [incentive, returnAmount, BigInt(5), target(0), zeroWeightEpochs],
   }),
 });
+
+/** A successful cursor read, answering epoch 4 (the claim then moves it to 5). */
+const CURSOR_OK = {
+  success: true,
+  returnData: encodeFunctionResult({
+    abi: DISPENSER.abi,
+    functionName: 'mapLastClaimedStakingEpochs',
+    result: BigInt(4),
+  }),
+};
 
 /**
  * Mocks the chain reads: the processors and withheld amounts, then bridging decimals. Every
@@ -86,7 +102,11 @@ const mockChainState = (chains: ChainSetup[], incentives: bigint[][]) => {
 
   const result = incentives
     .flat()
-    .flatMap((incentive) => [{ success: true, returnData: '0x' }, calculatedResult(incentive)]);
+    .flatMap((incentive) => [
+      CURSOR_OK,
+      { success: true, returnData: '0x' },
+      calculatedResult(incentive),
+    ]);
   mockSimulateContract.mockImplementation(
     (_config: unknown, { functionName }: { functionName: string }) =>
       Promise.resolve(
@@ -104,6 +124,8 @@ beforeEach(() => {
     messageCost: MESSAGE_COST,
     tokenCost: TOKEN_COST,
   });
+  mockEstimateFeesPerGas.mockResolvedValue({ maxFeePerGas: BigInt(10) });
+  mockEstimateGas.mockResolvedValue(BigInt(100));
 });
 
 type SimulatedParams = {
@@ -282,6 +304,7 @@ describe('quoteChainClaims', () => {
     mockChainState([{}], [[OLAS]]);
     mockSimulateContract.mockResolvedValue({
       result: [
+        CURSOR_OK,
         { success: true, returnData: '0x' },
         {
           success: false,
@@ -312,10 +335,13 @@ describe('quoteChainClaims', () => {
     const calculated = calculatedResult(OLAS);
     mockSimulateContract.mockResolvedValue({
       result: [
+        CURSOR_OK,
         ok,
         calculated,
+        CURSOR_OK,
         ok,
         calculated,
+        CURSOR_OK,
         ok,
         {
           success: false,
@@ -352,10 +378,7 @@ describe('quoteChainClaims', () => {
   ])('reports a reverted quote call with %s', async (_, returnData, reason) => {
     mockChainState([{}], [[OLAS]]);
     mockSimulateContract.mockResolvedValue({
-      result: [
-        { success: false, returnData },
-        { success: true, returnData: '0x' },
-      ],
+      result: [CURSOR_OK, { success: false, returnData }, { success: true, returnData: '0x' }],
     });
 
     await expect(quoteChainClaims([[GNOSIS], [[target(1)]]], ACCOUNT, BigInt(1))).rejects.toThrow(
@@ -367,6 +390,7 @@ describe('quoteChainClaims', () => {
     mockChainState([{}], [[OLAS]]);
     mockSimulateContract.mockResolvedValue({
       result: [
+        CURSOR_OK,
         { success: false, returnData: '0x' },
         { success: true, returnData: '0x' },
       ],
@@ -386,6 +410,7 @@ describe('quoteChainClaims', () => {
     });
     mockSimulateContract.mockResolvedValue({
       result: [
+        CURSOR_OK,
         { success: false, returnData: '0x' },
         { success: false, returnData: wrongAmount },
       ],
@@ -444,20 +469,23 @@ describe('quoteChainClaims', () => {
 
     const aggregate = simulatedParams('aggregate3');
     const calls = aggregate.args[0] as { target: Address; callData: Hex }[];
+    // Per target: read its cursor, checkpoint it, then calculate.
     expect(calls.map((call) => call.target)).toEqual([
+      DISPENSER_ADDRESS,
       VOTE_WEIGHTING_ADDRESS,
+      DISPENSER_ADDRESS,
       DISPENSER_ADDRESS,
       VOTE_WEIGHTING_ADDRESS,
       DISPENSER_ADDRESS,
     ]);
-    const checkpoints = [calls[0], calls[2]].map(({ callData }) =>
+    const checkpoints = [calls[1], calls[4]].map(({ callData }) =>
       decodeFunctionData({ abi: CHECKPOINT_ABI, data: callData }),
     );
     expect(checkpoints).toEqual([
       { functionName: 'checkpointNominee', args: [target(1), BigInt(GNOSIS)] },
       { functionName: 'checkpointNominee', args: [target(2), BigInt(GNOSIS)] },
     ]);
-    const calculations = [calls[1], calls[3]].map(({ callData }) =>
+    const calculations = [calls[2], calls[5]].map(({ callData }) =>
       decodeFunctionData({ abi: DISPENSER.abi, data: callData }),
     );
     expect(calculations.map(({ functionName }) => functionName)).toEqual([
@@ -530,10 +558,87 @@ describe('quoteChainClaims', () => {
 
     const aggregate = simulatedParams('aggregate3');
     const calls = aggregate.args[0] as { callData: Hex }[];
-    const decimals = [calls[1], calls[3]].map(
+    const decimals = [calls[2], calls[5]].map(
       ({ callData }) => decodeFunctionData({ abi: DISPENSER.abi, data: callData }).args?.[3],
     );
     expect(decimals).toEqual([BigInt(8), BigInt(18)]);
+  });
+});
+
+describe('prepared details (review B1, B3)', () => {
+  it('quotes each target epoch range, return and the chain withheld credit', async () => {
+    mockChainState([{ withheld: OLAS }], [[OLAS + OLAS]]);
+    mockSimulateContract.mockResolvedValue({
+      result: [
+        CURSOR_OK,
+        { success: true, returnData: '0x' },
+        calculatedResult(OLAS * BigInt(2), OLAS),
+      ],
+    });
+
+    const [quote] = await quoteChainClaims([[GNOSIS], [[target(1)]]], ACCOUNT, BigInt(1));
+
+    expect(quote).toMatchObject({
+      incentives: [OLAS * BigInt(2)],
+      returns: [OLAS],
+      fromEpochs: [4],
+      toEpochs: [5],
+      withheldUsed: OLAS,
+    });
+  });
+
+  it('counts a zero-weight refund shared in one batch once, as the contract does', async () => {
+    mockReadContracts
+      .mockResolvedValueOnce([processor(0)])
+      .mockResolvedValueOnce([ZERO])
+      .mockResolvedValueOnce([BigInt(18)])
+      // mapEpochStakingPoints(7) for the duplicate: its staking incentive is taken off.
+      .mockResolvedValueOnce([[OLAS * BigInt(3), ZERO, ZERO, ZERO]]);
+    mockSimulateContract.mockResolvedValue({
+      result: [
+        CURSOR_OK,
+        { success: true, returnData: '0x' },
+        calculatedResult(ZERO, OLAS * BigInt(3), [BigInt(7)]),
+        CURSOR_OK,
+        { success: true, returnData: '0x' },
+        calculatedResult(ZERO, OLAS * BigInt(3), [BigInt(7)]),
+      ],
+    });
+
+    const [quote] = await quoteChainClaims(
+      [[GNOSIS], [[target(1), target(2)]]],
+      ACCOUNT,
+      BigInt(1),
+    );
+
+    expect(quote.returns).toEqual([OLAS * BigInt(3), ZERO]);
+  });
+
+  it('returns the ETH value, gas and the gas fee bound of the prepared claim', async () => {
+    mockChainState([{}], [[OLAS]]);
+    mockEstimateGas.mockResolvedValue(BigInt(200));
+    mockEstimateFeesPerGas.mockResolvedValue({ maxFeePerGas: BigInt(3) });
+
+    const prepared = await prepareClaim([[GNOSIS], [[target(1)]]], ACCOUNT, BigInt(1));
+
+    expect(prepared.fees).toEqual({
+      value: ZERO,
+      gas: BigInt(200),
+      maxFeePerGas: BigInt(3),
+      maxGasCost: BigInt(600),
+    });
+    expect(prepared.numClaimedEpochs).toBe(BigInt(1));
+  });
+
+  it('still prepares when the fee cannot be estimated, with no fee bound', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    mockChainState([{}], [[OLAS]]);
+    mockEstimateFeesPerGas.mockRejectedValue(new Error('no fee data'));
+
+    const prepared = await prepareClaim([[GNOSIS], [[target(1)]]], ACCOUNT, BigInt(1));
+
+    expect(prepared.fees.maxGasCost).toBeNull();
+    jest.restoreAllMocks();
   });
 });
 

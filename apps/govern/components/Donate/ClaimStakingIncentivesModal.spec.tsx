@@ -9,8 +9,10 @@ import {
   type EpochEffect,
   type TargetHistory,
 } from 'common-util/functions/historical-claim-plan';
+import { nomineeKey } from 'common-util/functions/nominee-key';
 import {
   type ClaimNotice,
+  type PreparedClaim,
   useClaimStakingIncentivesBatch,
 } from 'hooks/useClaimStakingIncentivesBatch';
 
@@ -76,15 +78,20 @@ jest.mock('hooks/useClaimStakingIncentivesBatch', () => ({
 type ClaimProps = Parameters<typeof useClaimStakingIncentivesBatch>[0];
 type ClaimState = ReturnType<typeof useClaimStakingIncentivesBatch>;
 const HASH = '0xabc';
-const CLAIM_BUTTON = /Simulate and claim next transaction/;
+const CLAIM_BUTTON = /Simulate the next transaction/;
 
 const renderModal = (claimState: Partial<ClaimState> = {}) => {
   const renders: ClaimProps[] = [];
-  const claimIncentivesForBatch = jest.fn();
+  const prepareClaimForStep = jest.fn();
+  const confirmPreparedClaim = jest.fn();
+  const discardPreparedClaim = jest.fn();
   jest.mocked(useClaimStakingIncentivesBatch).mockImplementation((props) => {
     renders.push(props);
     return {
-      claimIncentivesForBatch,
+      prepareClaimForStep,
+      confirmPreparedClaim,
+      discardPreparedClaim,
+      prepared: null,
       dismissPendingClaim: jest.fn(),
       claimButtonState: 'idle',
       pendingHash: undefined,
@@ -92,9 +99,10 @@ const renderModal = (claimState: Partial<ClaimState> = {}) => {
       ...claimState,
     };
   });
-  render(<ClaimStakingIncentivesModal onClose={jest.fn()} />);
+  const onClose = jest.fn();
+  render(<ClaimStakingIncentivesModal onClose={onClose} />);
   const latestProps = () => renders[renders.length - 1];
-  return { latestProps, claimIncentivesForBatch };
+  return { latestProps, prepareClaimForStep, confirmPreparedClaim, discardPreparedClaim, onClose };
 };
 
 beforeEach(() => {
@@ -127,10 +135,22 @@ describe('<ClaimStakingIncentivesModal /> plan preview', () => {
     ).toBeInTheDocument();
   });
 
-  it('sends the first step of the plan', () => {
-    const { claimIncentivesForBatch } = renderModal();
+  it('prepares the first step of the plan, without sending it', () => {
+    const { prepareClaimForStep, confirmPreparedClaim } = renderModal();
     act(() => screen.getByRole('button', { name: CLAIM_BUTTON }).click());
-    expect(claimIncentivesForBatch).toHaveBeenCalledWith(mockPlan.current?.steps[0]);
+    expect(prepareClaimForStep).toHaveBeenCalledWith(mockPlan.current?.steps[0]);
+    expect(confirmPreparedClaim).not.toHaveBeenCalled();
+  });
+
+  it('includes withheld credit in the returns it previews (review B3)', () => {
+    mockPlan.current = buildClaimPlan({
+      histories: [history({ target: T1 })],
+      maxNumClaimingEpochs: 1,
+      maxNumStakingTargets: 10,
+      withheldByChain: { 100: BigInt(2) * E },
+    });
+    renderModal();
+    expect(screen.getByText(/incl\. 2 OLAS of withheld credit/)).toBeInTheDocument();
   });
 
   it('labels an unverified plan', () => {
@@ -158,6 +178,85 @@ describe('<ClaimStakingIncentivesModal /> plan preview', () => {
   });
 });
 
+describe('<ClaimStakingIncentivesModal /> prepared claim (review B1, B3)', () => {
+  const summary = {
+    batch: [[100], [[T1]]] as [number[], Hex[][]],
+    numClaimedEpochs: 1,
+    entries: [
+      {
+        target: T1,
+        chainId: 100,
+        fromEpoch: 42,
+        toEpoch: 43,
+        incentive: BigInt(5) * E,
+        returnAmount: E,
+      },
+    ],
+    withheldReturns: [{ chainId: 100, amount: E }],
+    value: BigInt(3) * BigInt(10) ** BigInt(15),
+    gas: BigInt(210_000),
+    maxGasCost: BigInt(4) * BigInt(10) ** BigInt(15),
+  };
+  const preparedClaim = (differences: PreparedClaim['differences'] = []): PreparedClaim => ({
+    step: mockPlan.current?.steps[2] as PreparedClaim['step'],
+    summary,
+    differences,
+    reviewedAgainst: differences.length ? 'previous-preparation' : 'plan',
+  });
+
+  it('shows the prepared ETH, gas and returns before the wallet opens', () => {
+    renderModal({ prepared: preparedClaim() });
+    expect(screen.getByTestId('prepared-claim')).toBeInTheDocument();
+    expect(screen.getByText('0.003 ETH')).toBeInTheDocument();
+    expect(screen.getByText('210000 gas, up to 0.004 ETH')).toBeInTheDocument();
+    expect(
+      screen.getByText(/2 OLAS \(incl\. withheld credit: 1 OLAS on chain 100\)/),
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId('prepared-differences')).toBeNull();
+  });
+
+  it('confirms or goes back on request', () => {
+    const { confirmPreparedClaim, discardPreparedClaim } = renderModal({
+      prepared: preparedClaim(),
+    });
+    act(() => screen.getByRole('button', { name: 'Confirm and open wallet' }).click());
+    expect(confirmPreparedClaim).toHaveBeenCalledTimes(1);
+    act(() => screen.getByRole('button', { name: 'Back to the plan' }).click());
+    expect(discardPreparedClaim).toHaveBeenCalledTimes(1);
+  });
+
+  it('names every change and asks for a renewed confirmation', () => {
+    renderModal({
+      prepared: preparedClaim([
+        { kind: 'epochs', key: nomineeKey(100, T1), before: [41, 42], after: [42, 43] },
+        { kind: 'value', before: BigInt(1), after: BigInt(2) },
+      ]),
+    });
+    expect(screen.getByTestId('prepared-differences')).toHaveTextContent(
+      'This transaction changed since you confirmed it',
+    );
+    expect(screen.getByText('Pool One (chain 100): epoch 41 → epoch 42.')).toBeInTheDocument();
+    expect(
+      screen.getByText(/ETH attached: 0\.000000000000000001 ETH → 0\.000000000000000002 ETH\./),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'Confirm the changed transaction' }),
+    ).toBeInTheDocument();
+  });
+
+  it('says when the fee could not be estimated', () => {
+    renderModal({ prepared: { ...preparedClaim(), summary: { ...summary, maxGasCost: null } } });
+    expect(screen.getByText('210000 gas (fee could not be estimated)')).toBeInTheDocument();
+  });
+
+  it('drops the prepared claim when the modal closes', () => {
+    const { discardPreparedClaim, onClose } = renderModal({ prepared: preparedClaim() });
+    act(() => screen.getByRole('button', { name: 'Close' }).click());
+    expect(discardPreparedClaim).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('<ClaimStakingIncentivesModal /> notices and pending claims', () => {
   it.each<[ClaimNotice, typeof notifyError, string[]]>([
     [
@@ -171,6 +270,14 @@ describe('<ClaimStakingIncentivesModal /> notices and pending claims', () => {
       ['Failed to claim staking incentives (transaction 1)', 'Paused()'],
     ],
     [{ kind: 'wallet-rejected' }, notifyWarning, ['Claim cancelled in your wallet']],
+    [
+      { kind: 'confirmation-required' },
+      notifyWarning,
+      [
+        'The transaction changed before the wallet opened',
+        'Nothing was sent. Review the changes and confirm again.',
+      ],
+    ],
     [
       { kind: 'quote-changed' },
       notifyWarning,

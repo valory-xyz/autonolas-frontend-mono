@@ -10,14 +10,14 @@ import {
 } from 'viem';
 import { useAccount } from 'wagmi';
 
-import { setPendingRetain } from 'store/govern';
+import { type RetainExpectation, setPendingRetain } from 'store/govern';
 import { type RootState, useAppDispatch, useAppSelector } from 'store/index';
 import { getErrorMessage } from 'libs/util-functions/src';
 import { MAINNET_CHAIN_ID } from 'common-util/constants/chains';
 import { wagmiConfig } from 'common-util/config/wagmi';
 import {
   type RetainAvailability,
-  type RetainPreview,
+  type RetainTransaction,
   getRetainAvailability,
   getRetainedAmount,
   prepareRetain,
@@ -33,28 +33,43 @@ export const RETAIN_RECEIPT_POLL_MS = 15 * 1000;
 /** How often an open retain view re-reads the state, so a concurrent retain is shown. */
 export const RETAIN_STATE_POLL_MS = 30 * 1000;
 
+/**
+ * A sent retain reconciled against what was confirmed: the `Retained` amount the receipt logged
+ * and the cursor re-read afterwards. `matches` is false when either differs.
+ */
+export type RetainReconciliation = {
+  hash: Hex;
+  returned: bigint | null;
+  expected: bigint;
+  expectedToEpoch: number;
+  cursorAfter: number | null;
+  matches: boolean;
+};
+
 export type RetainNotice =
   | { kind: 'unavailable'; reason: string }
-  | { kind: 'preview-changed' }
+  | { kind: 'preview-changed'; before: RetainTransaction | null; after: RetainTransaction | null }
   | { kind: 'already-in-flight'; hash?: Hex }
   | { kind: 'wallet-rejected' }
   | { kind: 'still-pending'; hash: Hex }
   | { kind: 'reverted'; hash: Hex }
-  | { kind: 'confirmed'; hash: Hex; returned: bigint | null }
+  | ({ kind: 'confirmed' } & RetainReconciliation)
+  | { kind: 'reconciled-by-cursor'; toEpoch: number }
   | { kind: 'refresh-failed'; message: string }
   | { kind: 'other'; message: string };
 
-const sameNextTransaction = (a: RetainPreview | null, b: RetainPreview) => {
-  const x = a?.transactions[0];
-  const y = b.transactions[0];
-  return (
-    !!x &&
-    !!y &&
-    x.fromEpoch === y.fromEpoch &&
-    x.toEpoch === y.toEpoch &&
-    x.expectedReturn === y.expectedReturn
-  );
-};
+const sameTransaction = (x: RetainTransaction | null, y: RetainTransaction | null) =>
+  !!x &&
+  !!y &&
+  x.fromEpoch === y.fromEpoch &&
+  x.toEpoch === y.toEpoch &&
+  x.expectedReturn === y.expectedReturn;
+
+const toExpectation = (tx: RetainTransaction): RetainExpectation => ({
+  fromEpoch: tx.fromEpoch,
+  toEpoch: tx.toEpoch,
+  expectedReturn: tx.expectedReturn.toString(),
+});
 
 /**
  * The `retain()` flow: its own availability (no pause check; see `retain.ts`), a preview, a
@@ -103,6 +118,40 @@ export const useRetain = ({
     account ? state.govern.pendingRetains[account] : undefined,
   );
   const pendingHash = pending && 'hash' in pending ? pending.hash : undefined;
+  // A 'sending' entry this mount did not create was left by a reload: it can be dismissed.
+  const ownSend = useRef(false);
+  /** The preview the user saw, and the one a recheck found instead, until they retain again. */
+  const [revision, setRevision] = useState<{
+    before: RetainTransaction | null;
+    after: RetainTransaction | null;
+  } | null>(null);
+
+  /** Compares the receipt and the re-read cursor with what was confirmed. */
+  const reconcile = useCallback(
+    async (hash: Hex, receipt: TransactionReceipt, expected: RetainExpectation) => {
+      const returned = getRetainedAmount(receipt);
+      let cursorAfter: number | null = null;
+      try {
+        const { data: after } = await refetch({ throwOnError: true });
+        cursorAfter = after?.cursor ?? null;
+      } catch (refreshError) {
+        console.error('Failed to refresh the retainer state', refreshError);
+        latestNotice.current({ kind: 'refresh-failed', message: getErrorMessage(refreshError) });
+      }
+      const expectedReturn = BigInt(expected.expectedReturn);
+      latestNotice.current({
+        kind: 'confirmed',
+        hash,
+        returned,
+        expected: expectedReturn,
+        expectedToEpoch: expected.toEpoch,
+        cursorAfter,
+        matches:
+          returned === expectedReturn && cursorAfter !== null && cursorAfter >= expected.toEpoch,
+      });
+    },
+    [refetch],
+  );
 
   const refreshReportingFailure = useCallback(async () => {
     try {
@@ -133,12 +182,12 @@ export const useRetain = ({
       if (!isActive) return;
       isActive = false;
       dispatch(setPendingRetain({ account, pending: null }));
-      latestNotice.current(
-        getUnclaimedReason(receipt) === null
-          ? { kind: 'confirmed', hash, returned: getRetainedAmount(receipt) }
-          : { kind: 'reverted', hash },
-      );
-      await refreshReportingFailure();
+      if (getUnclaimedReason(receipt) === null) {
+        await reconcile(hash, receipt, pending.expected);
+      } else {
+        latestNotice.current({ kind: 'reverted', hash });
+        await refreshReportingFailure();
+      }
     };
     check();
     const timer = setInterval(check, RETAIN_RECEIPT_POLL_MS);
@@ -146,7 +195,18 @@ export const useRetain = ({
       isActive = false;
       clearInterval(timer);
     };
-  }, [account, pending, dispatch, refreshReportingFailure]);
+  }, [account, pending, dispatch, refreshReportingFailure, reconcile]);
+
+  // An entry with no usable receipt (left by a reload while 'sending', or a dropped hash) is
+  // settled once the cursor shows its window processed: retrying before that could duplicate it.
+  useEffect(() => {
+    if (!account || !data || !pending || !('expected' in pending)) return;
+    if (pending.status === 'sending' && ownSend.current) return;
+    if (data.cursor >= pending.expected.toEpoch) {
+      dispatch(setPendingRetain({ account, pending: null }));
+      latestNotice.current({ kind: 'reconciled-by-cursor', toEpoch: pending.expected.toEpoch });
+    }
+  }, [account, data, pending, dispatch]);
 
   const retain = async () => {
     if (!account) {
@@ -162,11 +222,15 @@ export const useRetain = ({
     const write = (next: Parameters<typeof setPendingRetain>[0]['pending']) =>
       dispatch(setPendingRetain({ account, pending: next }));
     write({ status: 'preparing' });
-    const shownPreview = preview;
+    const shown = preview?.transactions[0] ?? null;
+    setRevision(null);
     let hash: Hex | undefined;
     try {
       if (mountedRef.current) setPhase('preparing');
-      // Re-read right before the wallet: another retain, or an epoch change, may have moved it.
+      const request = await prepareRetain(account);
+
+      // Re-read the cursor and the expected return after the simulation, right before dispatch:
+      // another retain, or an epoch change, may have moved them since the preview was shown.
       let fresh;
       let freshError: unknown = null;
       try {
@@ -187,20 +251,24 @@ export const useRetain = ({
         });
         return;
       }
-      if (!sameNextTransaction(shownPreview, previewRetain(fresh))) {
+      const next = previewRetain(fresh).transactions[0] ?? null;
+      if (!sameTransaction(shown, next)) {
         write(null);
-        onNotice({ kind: 'preview-changed' });
+        if (mountedRef.current) setRevision({ before: shown, after: next });
+        onNotice({ kind: 'preview-changed', before: shown, after: next });
         return;
       }
+      // `next` equals `shown`, which is non-null here.
+      const expected = toExpectation(next as RetainTransaction);
 
-      const request = await prepareRetain(account);
       const publicClient = getPublicClient(wagmiConfig, { chainId: MAINNET_CHAIN_ID });
       if (!publicClient) throw new Error('No Ethereum mainnet client is configured');
 
       if (mountedRef.current) setPhase('sending');
-      write({ status: 'sending' });
+      ownSend.current = true;
+      write({ status: 'sending', expected });
       hash = await writeContract(wagmiConfig, request);
-      write({ status: 'waiting', hash });
+      write({ status: 'waiting', hash, expected });
 
       let replacedReason: ReplacementReason | undefined;
       let receipt: TransactionReceipt;
@@ -213,7 +281,7 @@ export const useRetain = ({
           },
         });
       } catch (waitError) {
-        write({ status: 'unconfirmed', hash });
+        write({ status: 'unconfirmed', hash, expected });
         console.error(`Could not confirm retain transaction ${hash}`, waitError);
         onNotice({ kind: 'still-pending', hash });
         return;
@@ -226,10 +294,10 @@ export const useRetain = ({
             ? { kind: 'wallet-rejected' }
             : { kind: 'reverted', hash },
         );
+        await refreshReportingFailure();
       } else {
-        onNotice({ kind: 'confirmed', hash, returned: getRetainedAmount(receipt) });
+        await reconcile(hash, receipt, expected);
       }
-      await refreshReportingFailure();
     } catch (retainError) {
       if (!hash) write(null);
       console.error(`Failed to retain${hash ? ` (tx ${hash})` : ''}`, retainError);
@@ -240,13 +308,18 @@ export const useRetain = ({
           : { kind: 'other', message: claimError.kind === 'other' ? claimError.message : '' },
       );
     } finally {
+      ownSend.current = false;
       if (mountedRef.current) setPhase('idle');
     }
   };
 
-  /** For a hash the wallet replaced or dropped. */
+  // An unconfirmed hash, or a 'sending' entry left by a reload, after the user checked the wallet.
+  const canDismissPendingRetain =
+    pending?.status === 'unconfirmed' || (pending?.status === 'sending' && !ownSend.current);
+
+  /** For a hash the wallet replaced or dropped, or a request a reload left unanswered. */
   const dismissPendingRetain = () => {
-    if (account && pending?.status === 'unconfirmed') {
+    if (account && canDismissPendingRetain) {
       dispatch(setPendingRetain({ account, pending: null }));
     }
   };
@@ -257,7 +330,8 @@ export const useRetain = ({
     state: data ?? null,
     retain,
     pendingHash,
-    canDismissPendingRetain: pending?.status === 'unconfirmed',
+    canDismissPendingRetain,
+    revision,
     dismissPendingRetain,
     buttonState:
       phase === 'preparing' ? 'preparing' : phase !== 'idle' || pending ? 'pending' : 'idle',

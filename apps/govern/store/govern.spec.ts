@@ -1,11 +1,13 @@
 import type { Address } from 'viem';
 
 import type { Cursors } from 'common-util/functions/claim-batches';
+import { nomineeKey } from 'common-util/functions/nominee-key';
 
 import {
   clearState,
   governReducer,
   pruneOwnClaims,
+  reconcilePendingClaims,
   recordOwnClaims,
   setPendingClaim,
   setStakingContracts,
@@ -13,9 +15,10 @@ import {
 
 const ACCOUNT: Address = '0x00000000000000000000000000000000000000aa';
 const OTHER: Address = '0x00000000000000000000000000000000000000bb';
-const STAKING_CONTRACT: Address = '0x00000000000000000000000000000000000000cc';
-const OTHER_CONTRACT: Address = '0x00000000000000000000000000000000000000dd';
-const UNREAD_CONTRACT: Address = '0x00000000000000000000000000000000000000ee';
+// Cursor maps are keyed by nominee: chain and address together.
+const STAKING_CONTRACT = nomineeKey(100, '0x00000000000000000000000000000000000000cc');
+const OTHER_CONTRACT = nomineeKey(100, '0x00000000000000000000000000000000000000dd');
+const UNREAD_CONTRACT = nomineeKey(100, '0x00000000000000000000000000000000000000ee');
 const THROUGH: Cursors = { [STAKING_CONTRACT]: 10 };
 
 const write = (
@@ -46,7 +49,7 @@ describe('govern slice', () => {
   });
 
   it('forgets an account whose last pending claim is cleared', () => {
-    let state = write(undefined, ACCOUNT, 1, { status: 'sending' });
+    let state = write(undefined, ACCOUNT, 1, { status: 'sending', claimedThrough: THROUGH });
     state = write(state, ACCOUNT, 1, null);
 
     expect(state.pendingClaims).toEqual({});
@@ -119,5 +122,55 @@ describe('govern slice', () => {
     state = governReducer(state, pruneOwnClaims({ [STAKING_CONTRACT]: 9, [OTHER_CONTRACT]: 4 }));
 
     expect(state.ownClaimedThrough).toEqual({ [STAKING_CONTRACT]: 10 });
+  });
+  describe('nominee keys and reconciliation (review B5, B7)', () => {
+    it('keeps own claims of one address on two chains apart', () => {
+      const address = '0x00000000000000000000000000000000000000cc';
+      const state = governReducer(
+        undefined,
+        recordOwnClaims({ [nomineeKey(100, address)]: 10, [nomineeKey(137, address)]: 3 }),
+      );
+      expect(state.ownClaimedThrough).toEqual({
+        [nomineeKey(100, address)]: 10,
+        [nomineeKey(137, address)]: 3,
+      });
+    });
+
+    it('settles a sent claim once fresh cursors reached every window, recording its cursors', () => {
+      let state = write(undefined, ACCOUNT, 1, {
+        status: 'unconfirmed',
+        hash: '0xhash',
+        claimedThrough: { [STAKING_CONTRACT]: 10, [OTHER_CONTRACT]: 4 },
+      });
+      state = write(state, ACCOUNT, 2, {
+        status: 'sending',
+        claimedThrough: { [UNREAD_CONTRACT]: 7 },
+      });
+
+      state = governReducer(
+        state,
+        reconcilePendingClaims({
+          account: ACCOUNT,
+          cursors: { [STAKING_CONTRACT]: 10, [OTHER_CONTRACT]: 5, [UNREAD_CONTRACT]: 6 },
+        }),
+      );
+
+      expect(state.pendingClaims[ACCOUNT]).toEqual([
+        { status: 'sending', claimedThrough: { [UNREAD_CONTRACT]: 7 }, run: 2 },
+      ]);
+      expect(state.ownClaimedThrough).toEqual({ [STAKING_CONTRACT]: 10, [OTHER_CONTRACT]: 4 });
+    });
+
+    it('keeps a claim whose window one cursor has not reached', () => {
+      let state = write(undefined, ACCOUNT, 1, {
+        status: 'sending',
+        claimedThrough: { [STAKING_CONTRACT]: 10, [OTHER_CONTRACT]: 4 },
+      });
+      state = governReducer(
+        state,
+        reconcilePendingClaims({ account: ACCOUNT, cursors: { [STAKING_CONTRACT]: 10 } }),
+      );
+      expect(state.pendingClaims[ACCOUNT]).toHaveLength(1);
+    });
   });
 });
