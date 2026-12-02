@@ -1,7 +1,7 @@
 import { Address, Chain, createPublicClient, formatUnits, http } from 'viem';
 import { arbitrum, base, celo, gnosis, mainnet, mode, optimism, polygon } from 'viem/chains';
 
-import { RPC_URLS } from 'libs/util-constants/src';
+import { RPC_URLS, robinhood } from 'libs/util-constants/src';
 import { STAKING_TOKEN } from 'libs/util-contracts/src';
 import { getAddressFromBytes32 } from 'libs/util-functions/src';
 import { fetchNominees, Nominee } from 'libs/common-contract-functions/src';
@@ -25,7 +25,7 @@ import { ContractCacheData, StakingContract } from 'types';
 
 /** The chains this app reads staking contracts from, by id. */
 const CHAINS_BY_ID: Record<number, Chain> = Object.fromEntries(
-  [mainnet, optimism, gnosis, polygon, base, mode, arbitrum, celo].map((chain) => [
+  [mainnet, optimism, gnosis, polygon, base, mode, arbitrum, celo, robinhood].map((chain) => [
     chain.id,
     chain,
   ]),

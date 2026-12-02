@@ -6,7 +6,7 @@ import { fetchContractCacheDataFromChain } from 'common-util/fetch-contract-cach
 import { getContractCache, setContractCache } from 'common-util/blob';
 
 /** Chain IDs we allow for contract cache (have RPC and are used for staking). */
-const ALLOWED_CHAIN_IDS = new Set([1, 10, 100, 137, 8453, 34443]);
+const ALLOWED_CHAIN_IDS = new Set([1, 10, 100, 137, 4663, 8453, 34443]);
 
 /**
  * GET: Returns cached contract data. On cache miss, performs read-through (RPC + IPFS + blob write).

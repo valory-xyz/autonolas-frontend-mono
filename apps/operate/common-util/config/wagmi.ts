@@ -12,7 +12,7 @@ import {
   mode,
 } from 'wagmi/chains';
 
-import { RPC_URLS } from 'libs/util-constants/src';
+import { RPC_URLS, robinhood } from 'libs/util-constants/src';
 
 export const SUPPORTED_CHAINS: [Chain, ...Chain[]] = [
   mainnet,
@@ -23,6 +23,7 @@ export const SUPPORTED_CHAINS: [Chain, ...Chain[]] = [
   arbitrum,
   celo,
   mode,
+  robinhood,
 ];
 
 export const wagmiConfig = getDefaultConfig({
