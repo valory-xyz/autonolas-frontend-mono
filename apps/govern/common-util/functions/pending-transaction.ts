@@ -2,8 +2,13 @@ import {
   type Hex,
   type PublicClient,
   type TransactionReceipt,
+  type TransactionSerialized,
   TransactionNotFoundError,
   TransactionReceiptNotFoundError,
+  isHex,
+  keccak256,
+  parseTransaction,
+  recoverTransactionAddress,
 } from 'viem';
 
 import type { TransactionIdentity } from 'store/govern';
@@ -24,6 +29,24 @@ export const readTransactionIdentity = async (
     if (error instanceof TransactionNotFoundError) return null;
     throw error;
   }
+};
+
+/** The wallet's signed bytes authenticate the exact hash, sender and nonce. */
+export const verifySignedTransactionIdentity = async (
+  hash: Hex,
+  raw: string,
+): Promise<TransactionIdentity> => {
+  if (!isHex(raw) || keccak256(raw).toLowerCase() !== hash.toLowerCase()) {
+    throw new Error('The signed transaction does not match the pending hash.');
+  }
+  const serializedTransaction = raw as TransactionSerialized;
+  const { chainId, nonce } = parseTransaction(serializedTransaction);
+  if (chainId !== undefined && chainId !== 1) {
+    throw new Error('The signed transaction belongs to a different chain.');
+  }
+  if (nonce === undefined) throw new Error('The signed transaction does not include a nonce.');
+  const from = await recoverTransactionAddress({ serializedTransaction });
+  return { from, nonce };
 };
 
 type Resolution =

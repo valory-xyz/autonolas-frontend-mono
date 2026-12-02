@@ -293,10 +293,10 @@ export const useRetain = ({
         validate,
         canSend: () => !cancelled(),
         wasRejected: (error) => toClaimError(error).kind === 'wallet-rejected',
-        send: async (expected) => {
+        send: async (expected, requestId) => {
           if (mountedRef.current) setPhase('sending');
           liveWalletRequests.add(account);
-          write({ status: 'sending', expected });
+          write({ status: 'sending', expected, requestId });
           try {
             return await writeContract(wagmiConfig, request);
           } finally {
@@ -316,7 +316,7 @@ export const useRetain = ({
       }
       hash = sent.hash;
       const expected = sent.validated;
-      write({ status: 'waiting', hash, expected });
+      write({ status: 'waiting', hash, expected, requestId: sent.id });
       const sentHash = hash;
       void readTransactionIdentity(publicClient, sentHash)
         .then((transaction) => {
@@ -344,7 +344,7 @@ export const useRetain = ({
           },
         });
       } catch (waitError) {
-        write({ status: 'unconfirmed', hash, expected });
+        write({ status: 'unconfirmed', hash, expected, requestId: sent.id });
         console.error(`Could not confirm retain transaction ${hash}`, waitError);
         onNotice({ kind: 'still-pending', hash });
         return;
@@ -409,6 +409,7 @@ export const useRetain = ({
     state: data ?? null,
     retain,
     cancelPreparation,
+    refresh: refreshReportingFailure,
     pendingHash,
     canDismissPendingRetain,
     revision,

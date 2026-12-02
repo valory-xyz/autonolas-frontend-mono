@@ -36,6 +36,8 @@ jest.mock('store/index', () => ({
     }),
 }));
 
+jest.mock('./PendingWalletRecovery', () => ({ PendingWalletRecovery: () => null }));
+
 const T1 = `0x${'0'.repeat(24)}${'1'.repeat(40)}` as Hex;
 const T2 = `0x${'0'.repeat(24)}${'2'.repeat(40)}` as Hex;
 const E = BigInt(10) ** BigInt(18);
@@ -59,6 +61,17 @@ const planOf = (histories: TargetHistory[]) =>
 
 const mockPlan: { current: ClaimPlan | null } = { current: null };
 const mockLoadError: { current: string | null } = { current: null };
+jest.mock('common-util/functions/dispenser-availability', () => ({
+  UNVERIFIED_MESSAGE: 'Unable to verify availability',
+}));
+jest.mock('hooks/useStakingClaimAvailability', () => ({
+  AVAILABILITY_POLL_MS: 15000,
+  useStakingClaimAvailability: () => ({
+    availability: { status: 'available', observed: { seq: 1 } },
+    checkNow: jest.fn(),
+    readCachedAvailability: jest.fn(),
+  }),
+}));
 jest.mock('hooks/useClaimableNomineeBatches', () => ({
   useClaimableNomineesBatches: () => ({
     plan: mockPlan.current,

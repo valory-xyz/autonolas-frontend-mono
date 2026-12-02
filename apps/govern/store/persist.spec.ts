@@ -3,10 +3,11 @@ import type { Address } from 'viem';
 
 import { nomineeKey } from 'common-util/functions/nominee-key';
 
-import { governReducer, governSlice, setPendingClaim } from './govern';
+import { type GovernPersistedState, governReducer, governSlice, setPendingClaim } from './govern';
 import {
   CLAIM_STATE_STORAGE_KEY,
   loadPersistedClaimState,
+  mergePersistedClaimChanges,
   normalisePersisted,
   savePersistedClaimState,
 } from './persist';
@@ -108,5 +109,71 @@ describe('persisted claim state (review B7)', () => {
       ),
     ).not.toThrow();
     jest.restoreAllMocks();
+  });
+  it('keeps another tab’s receipt tracking when a stale tab prepares and then stops', () => {
+    const empty = { pendingClaims: {}, pendingRetains: {}, ownClaimedThrough: {} };
+    const pending: GovernPersistedState = {
+      ...empty,
+      pendingClaims: {
+        [ACCOUNT]: [
+          { run: 1, status: 'unconfirmed', hash: '0xabc', claimedThrough: { [KEY]: 41 } },
+        ],
+      },
+      ownClaimedThrough: { [KEY]: 40 },
+    };
+    const preparing: GovernPersistedState = {
+      ...empty,
+      pendingClaims: {
+        [ACCOUNT]: [{ run: 2, status: 'preparing' }],
+      },
+    };
+
+    expect(mergePersistedClaimChanges(pending, empty, preparing)).toEqual(pending);
+    expect(mergePersistedClaimChanges(pending, preparing, empty)).toEqual(pending);
+  });
+
+  it('does not resurrect a cleared claim or clear a newer retain from an old tab', () => {
+    const previous: GovernPersistedState = {
+      pendingClaims: {
+        [ACCOUNT]: [
+          { run: 1, status: 'unconfirmed', hash: '0xabc', claimedThrough: { [KEY]: 41 } },
+        ],
+      },
+      pendingRetains: {},
+      ownClaimedThrough: {},
+    };
+    const latest: GovernPersistedState = {
+      pendingClaims: {},
+      pendingRetains: {
+        [ACCOUNT]: { status: 'sending', expected: EXPECTED, requestId: 'newer' },
+      },
+      ownClaimedThrough: {},
+    };
+
+    expect(
+      mergePersistedClaimChanges(
+        latest,
+        {
+          ...previous,
+          pendingRetains: {
+            [ACCOUNT]: { status: 'sending', expected: EXPECTED, requestId: 'older' },
+          },
+        },
+        {
+          ...previous,
+          pendingClaims: {
+            [ACCOUNT]: [
+              {
+                run: 1,
+                status: 'unconfirmed',
+                hash: '0xabc',
+                claimedThrough: { [KEY]: 41 },
+                transaction: { from: ACCOUNT, nonce: 3 },
+              },
+            ],
+          },
+        },
+      ),
+    ).toEqual(latest);
   });
 });

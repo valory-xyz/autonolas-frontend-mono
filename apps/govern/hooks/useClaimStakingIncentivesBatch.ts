@@ -50,6 +50,8 @@ import {
   settleSharedWalletRequest,
 } from 'common-util/functions/shared-wallet-request';
 
+import type { ObservedAvailability } from 'common-util/functions/dispenser-availability';
+
 import { useSharedWalletRequest } from './useSharedWalletRequest';
 
 /** Long enough for a congested mainnet; past it the tx is reported as still pending, not resent. */
@@ -85,7 +87,8 @@ export type ClaimNotice =
   | { kind: 'nonce-consumed'; hash: Hex }
   | { kind: 'still-pending'; hash: Hex; timedOut: boolean }
   | { kind: 'already-in-flight'; message: string }
-  | { kind: 'refresh-failed'; message: string };
+  | { kind: 'refresh-failed'; message: string }
+  | { kind: 'unavailable'; reason: string };
 
 type PreparedRequest = Awaited<ReturnType<typeof prepareClaim>>['request'];
 
@@ -103,6 +106,8 @@ export type PreparedClaim = {
 
 type ClaimStakingIncentivesBatchProps = {
   onSuccess: () => void;
+  checkAvailability: (blockNumber?: bigint) => Promise<ObservedAvailability>;
+  readCachedAvailability: () => ObservedAvailability | undefined;
   onNotice: (notice: ClaimNotice) => void;
   /** A claim whose wait ended without a receipt got one later. */
   onLateReceipt: (outcome: { hash: Hex; claimed: boolean }) => void;
@@ -310,6 +315,14 @@ export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatc
     return toClaimError(error);
   };
 
+  const checkForRun = async (token: number, forAccount: Address, blockNumber?: bigint) => {
+    const availability = await props.checkAvailability(blockNumber);
+    if (token !== prepareToken.current || activeAccount.current !== forAccount) return false;
+    if (availability.status === 'available') return true;
+    onNotice({ kind: 'unavailable', reason: availability.reason });
+    return false;
+  };
+
   /**
    * Simulates `step` and shows what it would do (targets, epochs, incentives, returns, withheld
    * credit, ETH value, gas) for confirmation. Never opens the wallet.
@@ -325,6 +338,7 @@ export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatc
     setPrepared(null);
     if (mountedRef.current) setPhase('preparing');
     try {
+      if (!(await checkForRun(token, account))) return;
       const result = await prepareClaim(step.batch, account, BigInt(step.numClaimedEpochs));
       if (token !== prepareToken.current) return;
       const summary = summarizePrepared(result);
@@ -366,6 +380,10 @@ export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatc
     let hash: Hex | undefined;
     try {
       if (mountedRef.current) setPhase('preparing');
+      if (!(await checkForRun(token, account))) {
+        writeOwnEntry(null);
+        return;
+      }
       const { summary } = confirmed.claim;
       const fresh = await prepareClaim(summary.batch, account, BigInt(summary.numClaimedEpochs));
       if (token !== prepareToken.current) {
@@ -399,8 +417,19 @@ export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatc
         account,
         client: publicClient,
         validate: async () => {
-          cursorsChanged = !(await areClaimCursorsCurrent(fresh.quotes));
-          return cursorsChanged ? null : true;
+          const { number: blockNumber } = await publicClient.getBlock({ blockTag: 'latest' });
+          const [current, available] = await Promise.all([
+            areClaimCursorsCurrent(fresh.quotes, blockNumber),
+            checkForRun(token, account, blockNumber),
+          ]);
+          cursorsChanged = !current;
+          if (!available) return null;
+          const latest = props.readCachedAvailability();
+          if (latest && latest.status !== 'available') {
+            onNotice({ kind: 'unavailable', reason: latest.reason });
+            return null;
+          }
+          return current ? true : null;
         },
         canSend: () => token === prepareToken.current && activeAccount.current === account,
         wasRejected: (error) => toClaimError(error).kind === 'wallet-rejected',
@@ -496,7 +525,8 @@ export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatc
         onNotice(toClaimError(error));
         return;
       }
-      // Nothing was sent, so nothing can mine: the next Claim may send.
+      // No hash was returned. If opening the wallet failed ambiguously, the shared request
+      // still holds the guard until the user can check it.
       writeOwnEntry(null);
       setPrepared(null);
       console.error('Failed to claim staking incentives', error);

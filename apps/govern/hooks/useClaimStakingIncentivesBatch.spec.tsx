@@ -41,6 +41,7 @@ jest.mock('@wagmi/core', () => ({
 }));
 const mockGetPublicClient = jest.fn();
 const mockPublicClient = {
+  getBlock: async () => ({ number: 10n }),
   waitForTransactionReceipt: (...args: unknown[]) => mockWaitForTransactionReceipt(...args),
   getTransactionReceipt: (...args: unknown[]) => mockGetTransactionReceipt(...args),
   getTransaction: (...args: unknown[]) => mockGetTransaction(...args),
@@ -151,6 +152,8 @@ const setup = (
 ) => {
   const props = {
     onSuccess: jest.fn(),
+    checkAvailability: jest.fn().mockResolvedValue({ status: 'available', observed: { seq: 1 } }),
+    readCachedAvailability: jest.fn(),
     onNotice: jest.fn(),
     onLateReceipt: jest.fn(),
     onReceiptLookupFailed: jest.fn(),
@@ -1289,5 +1292,59 @@ describe('useClaimStakingIncentivesBatch', () => {
     expect(mockWriteContract).not.toHaveBeenCalled();
     expect(props.onNotice).toHaveBeenCalledWith({ kind: 'claims-changed' });
     expect(props.onNotice).not.toHaveBeenCalledWith({ kind: 'nothing-to-claim' });
+  });
+  it('does not prepare a claim while the Dispenser is paused', async () => {
+    const { result, props } = setup();
+    props.checkAvailability.mockResolvedValue({
+      status: 'paused',
+      reason: 'Governance paused staking claims',
+      observed: { seq: 1 },
+    });
+    await act(() => result.current.prepareClaimForStep(FIRST));
+
+    expect(mockPrepareClaim).not.toHaveBeenCalled();
+    expect(props.onNotice).toHaveBeenCalledWith({
+      kind: 'unavailable',
+      reason: 'Governance paused staking claims',
+    });
+  });
+
+  it.each(['paused', 'unverified'])(
+    'does not open the wallet if the final check is %s',
+    async (status) => {
+      mockPrepareClaim.mockResolvedValue(prepared(FIRST));
+      const { result, props } = setup();
+      await prepareOnly(result, FIRST);
+      props.checkAvailability
+        .mockResolvedValueOnce({ status: 'available', observed: { seq: 2 } })
+        .mockResolvedValueOnce({ status, reason: 'Final check failed', observed: { seq: 3 } });
+
+      await act(() => result.current.confirmPreparedClaim());
+
+      expect(mockAreClaimCursorsCurrent).toHaveBeenCalledTimes(1);
+      expect(mockWriteContract).not.toHaveBeenCalled();
+      expect(props.onNotice).toHaveBeenCalledWith({
+        kind: 'unavailable',
+        reason: 'Final check failed',
+      });
+      expect(pendingStatuses()).toEqual([]);
+    },
+  );
+  it('holds the wallet when a newer cached pause arrives during final validation', async () => {
+    mockPrepareClaim.mockResolvedValue(prepared(FIRST));
+    const { result, props } = setup();
+    await prepareOnly(result, FIRST);
+    props.readCachedAvailability.mockReturnValue({
+      status: 'paused',
+      reason: 'Newer pause',
+      observed: { seq: 4, blockNumber: 11n },
+    });
+
+    await act(() => result.current.confirmPreparedClaim());
+
+    expect(mockAreClaimCursorsCurrent).toHaveBeenLastCalledWith(expect.anything(), 10n);
+    expect(props.checkAvailability).toHaveBeenLastCalledWith(10n);
+    expect(mockWriteContract).not.toHaveBeenCalled();
+    expect(props.onNotice).toHaveBeenCalledWith({ kind: 'unavailable', reason: 'Newer pause' });
   });
 });

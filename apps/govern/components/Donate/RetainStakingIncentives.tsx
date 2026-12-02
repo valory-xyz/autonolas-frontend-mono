@@ -7,6 +7,7 @@ import { type RetainNotice, useRetain } from 'hooks/useRetain';
 import { UNVERIFIED_MESSAGE } from 'common-util/functions/retain';
 
 import { formatOlas } from './ClaimPlanPreview';
+import { PendingWalletRecovery } from './PendingWalletRecovery';
 
 const { Text, Paragraph } = Typography;
 
@@ -89,6 +90,7 @@ export const RetainModal = ({ onClose }: { onClose: () => void }) => {
     preview,
     retain,
     cancelPreparation,
+    refresh,
     pendingHash,
     canDismissPendingRetain,
     dismissPendingRetain,
@@ -111,7 +113,10 @@ export const RetainModal = ({ onClose }: { onClose: () => void }) => {
         </Paragraph>
 
         {pendingHash && (
-          <Text type="warning">{`Transaction ${pendingHash} is still pending.`}</Text>
+          <>
+            <Text type="warning">{`Transaction ${pendingHash} is still pending.`}</Text>
+            <PendingWalletRecovery key={pendingHash} hash={pendingHash} onSettled={refresh} />
+          </>
         )}
         {canDismissPendingRetain && (
           <Space size={8} wrap>

@@ -308,12 +308,14 @@ export const PreparedClaimPanel = ({
   prepared,
   contracts,
   isBusy,
+  canConfirm,
   onConfirm,
   onBack,
 }: {
   prepared: PreparedClaim;
   contracts: StakingContract[];
   isBusy: boolean;
+  canConfirm: boolean;
   onConfirm: () => void;
   onBack: () => void;
 }) => {
@@ -389,7 +391,13 @@ export const PreparedClaimPanel = ({
         </Descriptions.Item>
       </Descriptions>
       <Space size={8} wrap>
-        <Button type="primary" size="large" loading={isBusy} onClick={onConfirm}>
+        <Button
+          type="primary"
+          size="large"
+          loading={isBusy}
+          disabled={!canConfirm}
+          onClick={onConfirm}
+        >
           {differences.length > 0 ? 'Confirm the changed transaction' : 'Confirm and open wallet'}
         </Button>
         <Button size="large" disabled={isBusy} onClick={onBack}>

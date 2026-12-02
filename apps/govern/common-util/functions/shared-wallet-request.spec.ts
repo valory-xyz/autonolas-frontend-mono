@@ -6,6 +6,7 @@ import {
 } from 'viem';
 
 import {
+  checkSharedWalletRequest,
   clearUnansweredWalletRequest,
   parseWalletRequest,
   recordSharedWalletTransaction,
@@ -108,6 +109,26 @@ describe('shared wallet request', () => {
     });
     expect(getTransactionCount).toHaveBeenLastCalledWith({ address: ACCOUNT, blockTag: 'safe' });
     expect(duplicate).not.toHaveBeenCalled();
+    expect(pending()).toBeNull();
+  });
+
+  it('keeps an unknown hash pending until authenticated identity proves the nonce was used', async () => {
+    await sendGuardedWalletRequest({ ...opts, send: async () => HASH });
+    await expect(checkSharedWalletRequest(ACCOUNT, HASH, client)).resolves.toEqual({
+      kind: 'pending',
+      transaction: null,
+    });
+
+    getTransactionCount.mockResolvedValue(3);
+    await expect(
+      checkSharedWalletRequest(ACCOUNT, HASH, client, { from: ACCOUNT, nonce: 3 }),
+    ).resolves.toMatchObject({ kind: 'pending' });
+    expect(pending()).toMatchObject({ hash: HASH, transaction: { from: ACCOUNT, nonce: 3 } });
+
+    getTransactionCount.mockResolvedValue(4);
+    await expect(checkSharedWalletRequest(ACCOUNT, HASH, client)).resolves.toEqual({
+      kind: 'nonce-consumed',
+    });
     expect(pending()).toBeNull();
   });
 

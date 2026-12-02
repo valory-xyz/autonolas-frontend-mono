@@ -2,8 +2,8 @@ import { configureStore } from '@reduxjs/toolkit';
 import { createWrapper } from 'next-redux-wrapper';
 import { TypedUseSelectorHook, useDispatch, useSelector } from 'react-redux';
 
-import { governReducer, governSlice } from './govern';
-import { loadPersistedClaimState, savePersistedClaimState } from './persist';
+import { type GovernPersistedState, governReducer, governSlice } from './govern';
+import { loadPersistedClaimState, persistClaimChanges } from './persist';
 
 const persisted = loadPersistedClaimState();
 
@@ -16,14 +16,27 @@ export const store = configureStore({
     : undefined,
 });
 
-// Save the in-flight transactions and own-claim cursors whenever they change.
-let lastSaved: unknown[] = [];
+const selectPersistedState = ({
+  pendingClaims,
+  pendingRetains,
+  ownClaimedThrough,
+}: GovernPersistedState): GovernPersistedState => ({
+  pendingClaims,
+  pendingRetains,
+  ownClaimedThrough,
+});
+
+let previous = selectPersistedState(store.getState().govern);
 store.subscribe(() => {
-  const { pendingClaims, pendingRetains, ownClaimedThrough } = store.getState().govern;
-  const next = [pendingClaims, pendingRetains, ownClaimedThrough];
-  if (next.every((value, i) => value === lastSaved[i])) return;
-  lastSaved = next;
-  savePersistedClaimState({ pendingClaims, pendingRetains, ownClaimedThrough });
+  const next = selectPersistedState(store.getState().govern);
+  if (
+    next.pendingClaims === previous.pendingClaims &&
+    next.pendingRetains === previous.pendingRetains &&
+    next.ownClaimedThrough === previous.ownClaimedThrough
+  )
+    return;
+  persistClaimChanges(previous, next);
+  previous = next;
 });
 
 export const wrapper = createWrapper(() => store);

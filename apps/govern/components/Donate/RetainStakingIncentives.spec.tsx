@@ -22,6 +22,8 @@ jest.mock('@wagmi/core', () => ({
 jest.mock('wagmi', () => ({ useAccount: () => ({ isConnected: true }) }));
 jest.mock('common-util/config/wagmi', () => ({ wagmiConfig: {} }));
 
+jest.mock('./PendingWalletRecovery', () => ({ PendingWalletRecovery: () => null }));
+
 const E = BigInt(10) ** BigInt(18);
 type RetainHook = ReturnType<typeof useRetain>;
 const mockHook: { current: Partial<RetainHook> } = { current: {} };
@@ -47,6 +49,7 @@ jest.mock('hooks/useRetain', () => ({
       state: null,
       retain: mockRetain,
       cancelPreparation: jest.fn(),
+      refresh: jest.fn(),
       pendingHash: undefined,
       canDismissPendingRetain: false,
       dismissPendingRetain: jest.fn(),

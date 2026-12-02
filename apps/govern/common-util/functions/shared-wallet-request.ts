@@ -1,4 +1,4 @@
-import type { Address, Hex, PublicClient } from 'viem';
+import type { Address, Hex } from 'viem';
 
 import type { TransactionIdentity } from 'store/govern';
 
@@ -48,6 +48,34 @@ const save = (account: Address, entry: SharedWalletRequest | null) => {
 };
 
 const coordinationError = 'Unable to verify pending wallet requests across tabs in this browser.';
+type TransactionClient = Parameters<typeof readTransactionResolution>[0];
+
+export const checkSharedWalletRequest = async (
+  account: Address,
+  hash: Hex,
+  client: TransactionClient,
+  verifiedIdentity?: TransactionIdentity,
+) => {
+  if (!window.navigator.locks) throw new Error(coordinationError);
+  return window.navigator.locks.request(keyFor(account), async () => {
+    const current = read(account);
+    if (current && current.hash !== hash) {
+      throw new Error('The pending wallet request changed. Reopen this form and try again.');
+    }
+
+    const identity = verifiedIdentity ?? current?.transaction;
+    // Keep an authenticated identity even if the RPC call fails. The next check can retry it.
+    if (current && verifiedIdentity && !current.transaction) {
+      save(account, { ...current, transaction: verifiedIdentity });
+    }
+    const result = await readTransactionResolution(client, hash, identity);
+    if (current && result.kind !== 'pending') save(account, null);
+    if (current && result.kind === 'pending' && result.transaction && !identity) {
+      save(account, { ...current, transaction: result.transaction });
+    }
+    return result;
+  });
+};
 
 type GuardedSend<T> =
   | { kind: 'sent'; hash: Hex; id: string; validated: T }
@@ -57,10 +85,10 @@ type GuardedSend<T> =
 
 type SendOptions<T> = {
   account: Address;
-  client: Pick<PublicClient, 'getTransaction' | 'getTransactionCount' | 'getTransactionReceipt'>;
+  client: TransactionClient;
   validate: () => Promise<T | null>;
   canSend: () => boolean;
-  send: (validated: T) => Promise<Hex>;
+  send: (validated: T, id: string) => Promise<Hex>;
   wasRejected: (error: unknown) => boolean;
 };
 
@@ -99,7 +127,7 @@ export const sendGuardedWalletRequest = <T>({
     save(account, { id });
     let hash: Hex;
     try {
-      hash = await send(validated);
+      hash = await send(validated, id);
     } catch (error) {
       // An ambiguous wallet or RPC error can hide a broadcast. Only a wallet rejection proves
       // that the request can be cleared without the user checking the wallet.

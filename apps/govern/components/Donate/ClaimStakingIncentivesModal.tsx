@@ -3,6 +3,10 @@ import { Button, Flex, Modal, Space, Spin, Typography } from 'antd';
 
 import { notifyError, notifySuccess, notifyWarning } from 'libs/util-functions/src';
 import { useAppSelector } from 'store/index';
+import {
+  AVAILABILITY_POLL_MS,
+  useStakingClaimAvailability,
+} from 'hooks/useStakingClaimAvailability';
 import { useClaimableNomineesBatches } from 'hooks/useClaimableNomineeBatches';
 import {
   type ClaimButtonState,
@@ -13,7 +17,9 @@ import {
 import type { ClaimPlan } from 'common-util/functions/historical-claim-plan';
 import type { StakingContract } from 'types';
 
+import { ClaimAvailabilityAlert, isClaimAvailable } from './ClaimAvailabilityAlert';
 import { NextStep, PlanSummary, PreparedClaimPanel, TargetsTable } from './ClaimPlanPreview';
+import { PendingWalletRecovery } from './PendingWalletRecovery';
 import { StakingIncentivesModalContainer } from './styles';
 
 const { Text } = Typography;
@@ -33,6 +39,9 @@ const isClaimFailure = ({ kind }: ClaimNotice) =>
 
 const notifyClaimNotice = (notice: ClaimNotice, batchNumber: number) => {
   switch (notice.kind) {
+    case 'unavailable':
+      notifyWarning('Claim held', notice.reason);
+      return;
     case 'wallet-rejected':
       notifyWarning('Claim cancelled in your wallet');
       return;
@@ -99,6 +108,10 @@ type ClaimStakingIncentivesModalProps = {
 };
 
 export const ClaimStakingIncentivesModal = ({ onClose }: ClaimStakingIncentivesModalProps) => {
+  const { availability, checkNow, readCachedAvailability } = useStakingClaimAvailability({
+    pollIntervalMs: AVAILABILITY_POLL_MS,
+  });
+  const canClaim = isClaimAvailable(availability);
   const { stakingContracts } = useAppSelector((state) => state.govern);
   const {
     plan,
@@ -121,6 +134,8 @@ export const ClaimStakingIncentivesModal = ({ onClose }: ClaimStakingIncentivesM
     pendingHash,
     canDismissPendingClaim,
   } = useClaimStakingIncentivesBatch({
+    checkAvailability: checkNow,
+    readCachedAvailability,
     onSuccess: () => {
       confirmedCount.current += 1;
       notifySuccess(
@@ -161,9 +176,22 @@ export const ClaimStakingIncentivesModal = ({ onClose }: ClaimStakingIncentivesM
   const nextStep = steps[0];
   return (
     <Modal {...modalProps} onCancel={handleClose}>
+      <ClaimAvailabilityAlert availability={availability} />
       {(pendingHash || canDismissPendingClaim) && (
         <Space direction="vertical" size={4}>
-          {pendingHash && <Text type="warning">{stillPendingMessage(pendingHash)}</Text>}
+          {pendingHash && (
+            <>
+              <Text type="warning">{stillPendingMessage(pendingHash)}</Text>
+              <PendingWalletRecovery
+                key={pendingHash}
+                hash={pendingHash}
+                onSettled={async () => {
+                  discardPreparedClaim();
+                  await refetchClaimableBatches();
+                }}
+              />
+            </>
+          )}
           {canDismissPendingClaim && (
             <Space size={8}>
               <Text type="secondary">
@@ -187,6 +215,7 @@ export const ClaimStakingIncentivesModal = ({ onClose }: ClaimStakingIncentivesM
           prepared={prepared}
           contracts={stakingContracts}
           isBusy={claimButtonState !== 'idle'}
+          canConfirm={canClaim}
           onConfirm={confirmPreparedClaim}
           onBack={discardPreparedClaim}
         />
@@ -196,6 +225,7 @@ export const ClaimStakingIncentivesModal = ({ onClose }: ClaimStakingIncentivesM
           nextStep={nextStep}
           contracts={stakingContracts}
           claimButtonState={claimButtonState}
+          canClaim={canClaim}
           handleClaim={() => nextStep && prepareClaimForStep(nextStep)}
         />
       )}
@@ -223,6 +253,7 @@ type PlanContentProps = {
   nextStep: ClaimPlan['steps'][number] | undefined;
   contracts: StakingContract[];
   claimButtonState: ClaimButtonState;
+  canClaim: boolean;
   handleClaim: () => void;
 };
 
@@ -231,6 +262,7 @@ const PlanContent = ({
   nextStep,
   contracts,
   claimButtonState,
+  canClaim,
   handleClaim,
 }: PlanContentProps) => (
   <Flex vertical gap={16} style={{ width: '100%' }}>
@@ -243,6 +275,7 @@ const PlanContent = ({
           type="primary"
           size="large"
           loading={claimButtonState !== 'idle'}
+          disabled={!canClaim}
           onClick={handleClaim}
         >
           {claimButtonState === 'preparing'

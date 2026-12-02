@@ -8,7 +8,7 @@ import type { Cursors } from 'common-util/functions/claim-batches';
 import type { NomineeKey } from 'common-util/functions/nominee-key';
 
 export type TransactionIdentity = { from: Address; nonce: number };
-type TrackedTransaction = { hash: Hex; transaction?: TransactionIdentity };
+type TrackedTransaction = { hash: Hex; transaction?: TransactionIdentity; requestId?: string };
 
 export type PendingClaimStatus =
   | { status: 'preparing' }
@@ -31,7 +31,7 @@ export type RetainExpectation = { fromEpoch: number; toEpoch: number; expectedRe
  */
 export type PendingRetain =
   | { status: 'preparing' }
-  | { status: 'sending'; expected: RetainExpectation }
+  | { status: 'sending'; expected: RetainExpectation; requestId?: string }
   | ({ status: 'waiting'; expected: RetainExpectation } & TrackedTransaction)
   | ({ status: 'unconfirmed'; expected: RetainExpectation } & TrackedTransaction);
 

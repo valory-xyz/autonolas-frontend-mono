@@ -406,7 +406,10 @@ export const prepareClaim = async (
 };
 
 /** Fails closed if any target's cursor changed between preparation and wallet dispatch. */
-export const areClaimCursorsCurrent = async (quotes: ChainClaimQuote[]): Promise<boolean> => {
+export const areClaimCursorsCurrent = async (
+  quotes: ChainClaimQuote[],
+  blockNumber?: bigint,
+): Promise<boolean> => {
   const targets = quotes.flatMap(({ chainId, targets, fromEpochs }) =>
     targets.map((target, i) => ({
       hash: getNomineeHash(target, chainId) as Hex,
@@ -415,7 +418,7 @@ export const areClaimCursorsCurrent = async (quotes: ChainClaimQuote[]): Promise
   );
   const cursors = await readContracts(wagmiConfig, {
     allowFailure: false,
-    blockTag: 'latest',
+    ...(blockNumber === undefined ? { blockTag: 'latest' } : { blockNumber }),
     contracts: targets.map(({ hash }) => ({
       ...dispenserParams,
       functionName: 'mapLastClaimedStakingEpochs' as const,
