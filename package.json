@@ -150,7 +150,7 @@
     "body-parser": "1.20.3",
     "brace-expansion": "2.1.6",
     "braces": "3.0.3",
-    "cross-spawn": "7.0.5",
+    "cross-spawn": "7.1.0",
     "defu": "6.1.5",
     "h3": "1.15.9",
     "hono": "4.12.25",
