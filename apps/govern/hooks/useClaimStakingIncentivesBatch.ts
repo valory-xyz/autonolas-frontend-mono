@@ -10,7 +10,7 @@ import { getArbitrumBridgePayload, isOrbitChainId } from 'common-util/functions/
 import {
   type ObservedAvailability,
   UNVERIFIED_MESSAGE,
-  checkActionAvailability,
+  checkStakingClaimAvailability,
   nextObservationSeq,
 } from 'common-util/functions/dispenser-availability';
 
@@ -24,8 +24,6 @@ type ClaimStakingIncentivesBatchProps = {
   /** Reads the pause state now; injectable for tests. */
   checkAvailability?: () => Promise<ObservedAvailability>;
 };
-
-const checkStakingClaimAvailability = () => checkActionAvailability('claimStakingIncentives');
 
 export const useClaimStakingIncentivesBatch = ({
   onSuccess,
@@ -50,9 +48,9 @@ export const useClaimStakingIncentivesBatch = ({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      runRef.current += 1;
+      cancelPreparedClaim();
     };
-  }, []);
+  }, [cancelPreparedClaim]);
 
   const claimIncentivesForBatch = async (batch: [number[], Address[][]]) => {
     const [chainIds, stakingTargets] = batch;
@@ -115,9 +113,8 @@ export const useClaimStakingIncentivesBatch = ({
     } finally {
       if (mountedRef.current) setIsCheckingAvailability(false);
     }
-    // Closed (or replaced by another claim) while the recheck ran: never open the wallet.
-    if (isCancelled()) return;
     const latest = recordAvailability(queryClient, availability) ?? availability;
+    if (isCancelled()) return;
     if (latest.status !== 'available') {
       onUnavailable(latest);
       return;

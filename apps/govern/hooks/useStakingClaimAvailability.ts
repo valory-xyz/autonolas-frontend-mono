@@ -1,9 +1,8 @@
 import { type QueryClient, useQuery } from '@tanstack/react-query';
-import { useCallback } from 'react';
 
 import {
   type ObservedAvailability,
-  checkActionAvailability,
+  checkStakingClaimAvailability,
   isNewerObservation,
 } from 'common-util/functions/dispenser-availability';
 
@@ -32,16 +31,16 @@ export const recordAvailability = (queryClient: QueryClient, incoming: ObservedA
   );
 
 /**
- * Whether staking incentive claims pass the Dispenser's pause check. `checkActionAvailability`
+ * Whether staking incentive claims pass the Dispenser's pause check. `checkStakingClaimAvailability`
  * never throws, so a failed read is `unverified`, never `available`.
  */
 export const useStakingClaimAvailability = ({
   enabled = true,
   pollIntervalMs,
 }: { enabled?: boolean; pollIntervalMs?: number } = {}) => {
-  const { data, refetch, isFetching } = useQuery({
+  const { data } = useQuery({
     queryKey: STAKING_CLAIM_AVAILABILITY_QUERY_KEY,
-    queryFn: () => checkActionAvailability('claimStakingIncentives'),
+    queryFn: () => checkStakingClaimAvailability(),
     // Compare at the cache write so a completed poll cannot overwrite a newer pre-wallet read.
     structuralSharing: (current, incoming) =>
       newestOf(current as ObservedAvailability | undefined, incoming as ObservedAvailability),
@@ -51,11 +50,6 @@ export const useStakingClaimAvailability = ({
     staleTime: 0,
   });
 
-  const recheck = useCallback(async () => {
-    const result = await refetch();
-    return result.data;
-  }, [refetch]);
-
   const availability: StakingClaimAvailability = data ?? { status: 'checking' };
-  return { availability, isFetching, recheck };
+  return { availability };
 };

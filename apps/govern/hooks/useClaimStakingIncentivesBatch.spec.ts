@@ -64,7 +64,7 @@ describe('useClaimStakingIncentivesBatch', () => {
     queryClient = new QueryClient();
     checkAvailability.mockResolvedValue({
       status: 'available',
-      observed: { seq: 1 },
+      observed: { seq: 1, blockNumber: 100n },
     });
   });
 
@@ -253,7 +253,7 @@ describe('useClaimStakingIncentivesBatch', () => {
       const order: string[] = [];
       checkAvailability.mockImplementation(async () => {
         order.push('check');
-        return { status: 'available', observed: { seq: 1 } };
+        return { status: 'available', observed: { seq: 1, blockNumber: 100n } };
       });
       mockWriteContract.mockImplementation(() => order.push('write'));
 
@@ -270,7 +270,7 @@ describe('useClaimStakingIncentivesBatch', () => {
       const paused = {
         status: 'paused',
         reason: 'staking paused',
-        observed: { seq: 1 },
+        observed: { seq: 1, blockNumber: 100n },
       } as const;
       checkAvailability.mockResolvedValue(paused);
 
@@ -301,6 +301,29 @@ describe('useClaimStakingIncentivesBatch', () => {
       expect(onUnavailable).toHaveBeenCalledWith(unverified);
     });
 
+    it('withholds the wallet when the final read fails despite newer cached availability', async () => {
+      const newer = {
+        status: 'available',
+        observed: { seq: 9, blockNumber: 101n },
+      };
+      const failed: ObservedAvailability = {
+        status: 'unverified',
+        reason: 'Unable to verify availability',
+        observed: { seq: 1 },
+      };
+      queryClient.setQueryData(STAKING_CLAIM_AVAILABILITY_QUERY_KEY, newer);
+      checkAvailability.mockResolvedValue(failed);
+
+      const { result } = renderHook(() => useClaimStakingIncentivesBatch(hookProps()), { wrapper });
+      await act(async () => {
+        await result.current.claimIncentivesForBatch(batch);
+      });
+
+      expect(mockWriteContract).not.toHaveBeenCalled();
+      expect(onUnavailable).toHaveBeenCalledWith(failed);
+      expect(queryClient.getQueryData(STAKING_CLAIM_AVAILABILITY_QUERY_KEY)).toEqual(newer);
+    });
+
     it('a throwing check is unverified, never available', async () => {
       jest.spyOn(console, 'error').mockImplementation(() => undefined);
       checkAvailability.mockRejectedValue(new Error('RPC down'));
@@ -326,9 +349,9 @@ describe('useClaimStakingIncentivesBatch', () => {
           ? {
               status: 'paused',
               reason: 'paused mid-flow',
-              observed: { seq: 2 },
+              observed: { seq: 2, blockNumber: 100n },
             }
-          : { status: 'available', observed: { seq: 1 } },
+          : { status: 'available', observed: { seq: 1, blockNumber: 100n } },
       );
       mockGetArbitrumBridgePayload.mockImplementation(async () => {
         // Governance pauses while the estimate is in flight.
@@ -347,7 +370,7 @@ describe('useClaimStakingIncentivesBatch', () => {
       expect(onUnavailable).toHaveBeenCalledWith({
         status: 'paused',
         reason: 'paused mid-flow',
-        observed: { seq: 2 },
+        observed: { seq: 2, blockNumber: 100n },
       });
     });
   });
@@ -386,7 +409,7 @@ describe('useClaimStakingIncentivesBatch', () => {
       expect(checkAvailability).not.toHaveBeenCalled();
     });
 
-    it('cancelPreparedClaim during the availability recheck does not open the wallet', async () => {
+    it('records a pause from a cancelled final read without opening the wallet', async () => {
       let resolveCheck: (value: ObservedAvailability) => void = () => undefined;
       checkAvailability.mockReturnValue(
         new Promise((resolve) => {
@@ -399,14 +422,20 @@ describe('useClaimStakingIncentivesBatch', () => {
         claim = result.current.claimIncentivesForBatch([[100], [arbBatch[1][0]]]);
       });
 
+      const paused = {
+        status: 'paused',
+        reason: 'Paused during the final read',
+        observed: { seq: 2, blockNumber: 101n },
+      } as const;
       act(() => result.current.cancelPreparedClaim());
       await act(async () => {
-        resolveCheck({ status: 'available', observed: { seq: 1 } });
+        resolveCheck(paused);
         await claim;
       });
 
       expect(mockWriteContract).not.toHaveBeenCalled();
       expect(onUnavailable).not.toHaveBeenCalled();
+      expect(queryClient.getQueryData(STAKING_CLAIM_AVAILABILITY_QUERY_KEY)).toEqual(paused);
     });
 
     it('a cancelled claim does not block the next one', async () => {
