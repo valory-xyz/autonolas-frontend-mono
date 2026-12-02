@@ -1,6 +1,6 @@
 import { Alert } from 'antd';
 
-import { UNVERIFIED_MESSAGE } from 'common-util/functions/dispenser-availability';
+import { UNVERIFIED_MESSAGE } from 'common-util/constants/availability';
 import type { StakingClaimAvailability } from 'hooks/useStakingClaimAvailability';
 
 /** Explains why a staking claim is disabled; renders nothing while it is available. */

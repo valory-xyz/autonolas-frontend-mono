@@ -191,7 +191,14 @@ const mapWithConcurrency = async <T, R>(items: T[], limit: number, fn: (item: T)
   return results;
 };
 
-class QuoteChunkError extends Error {}
+class QuoteChunkError extends Error {
+  constructor(
+    message: string,
+    readonly effects: EpochEffect[] = [],
+  ) {
+    super(message);
+  }
+}
 
 /**
  * Quotes `length` epochs from `start` with the Dispenser's own historical calculation, in one
@@ -288,11 +295,9 @@ const quoteChunk = async (
   }
   const effects = effectsFromPrefixes(start, prefixes);
   if (effects.length < length) {
-    throw Object.assign(
-      new QuoteChunkError(
-        `calculateStakingIncentives reverted at epoch ${start + effects.length}.`,
-      ),
-      { effects },
+    throw new QuoteChunkError(
+      `calculateStakingIncentives reverted at epoch ${start + effects.length}.`,
+      effects,
     );
   }
   return effects;
@@ -325,8 +330,7 @@ const quoteTarget = async (
         ...(await quoteChunk(candidate, nomineeHash, bridgingDecimals, account, start, length)),
       );
     } catch (error) {
-      const partial = (error as { effects?: EpochEffect[] }).effects ?? [];
-      history.epochs.push(...partial);
+      if (error instanceof QuoteChunkError) history.epochs.push(...error.effects);
       return {
         ...history,
         incompleteReason: `${getErrorMessage(error)} Quoted ${history.epochs.length} of ${

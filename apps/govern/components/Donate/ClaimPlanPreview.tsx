@@ -35,7 +35,7 @@ const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
 /** Why a target needs the transactions it does, in the order the cursor moves. */
 export const describeTargetPlan = (target: TargetPlan, epochsPerTransaction: number) => {
   if (target.status === 'unverified') {
-    return `Not planned: ${target.unverifiedReason ?? 'the quote is incomplete.'}`;
+    return `Not planned: ${target.unverifiedReason}`;
   }
   if (target.status === 'no-effect') {
     const shared =
@@ -60,7 +60,6 @@ export const describeTargetPlan = (target: TargetPlan, epochsPerTransaction: num
       `Removed in epoch ${target.removedEpoch}; claimable up to epoch ${target.bound - 1}.`,
     );
   }
-  if (target.unverifiedReason) parts.push(`Unverified: ${target.unverifiedReason}`);
   return parts.join(' ');
 };
 
@@ -223,7 +222,6 @@ export const NextStep = ({
   <Flex vertical gap={8} data-testid="next-step">
     <Space size={8} wrap>
       <Text strong>{`Next: transaction ${index + 1} of ${total}`}</Text>
-      {step.isUnverified && <Tag>Unverified</Tag>}
       {step.incentive === BigInt(0) && step.returnAmount === BigInt(0) && (
         <Tag color="default">Cursor advance only</Tag>
       )}

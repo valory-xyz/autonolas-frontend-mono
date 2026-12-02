@@ -22,7 +22,7 @@ import {
 
 const ACCOUNT: Address = '0x00000000000000000000000000000000000000aa';
 const OTHER_ACCOUNT: Address = '0x00000000000000000000000000000000000000bb';
-const HASH = '0xhash' as const;
+const HASH = `0x${'d'.repeat(64)}` as const;
 const OLD_HASH = '0xold' as const;
 
 const mockAccount: { current: Address | undefined } = { current: ACCOUNT };
@@ -84,7 +84,6 @@ const batch = (target: Address): ClaimStep => ({
       toEpoch: 10,
       incentive: BigInt(0),
       returnAmount: BigInt(0),
-      isUnverified: false,
     },
   ],
   withheldReturns: [],
@@ -152,7 +151,9 @@ const setup = (
 ) => {
   const props = {
     onSuccess: jest.fn(),
-    checkAvailability: jest.fn().mockResolvedValue({ status: 'available', observed: { seq: 1 } }),
+    checkAvailability: jest
+      .fn()
+      .mockResolvedValue({ status: 'available', observed: { seq: 1, blockNumber: 100n } }),
     readCachedAvailability: jest.fn(),
     onNotice: jest.fn(),
     onLateReceipt: jest.fn(),
@@ -246,7 +247,7 @@ describe('useClaimStakingIncentivesBatch', () => {
     );
   });
 
-  // Regression (review B1): a concurrent rebuild stops for review; it never reaches the wallet.
+  // Regression: a concurrent rebuild stops for review; it never reaches the wallet.
   it('stops for review after a concurrent claim, instead of sending the rebuilt step', async () => {
     mockPrepareClaim
       .mockRejectedValueOnce(new RevertError('cursor moved'))
@@ -1130,7 +1131,7 @@ describe('useClaimStakingIncentivesBatch', () => {
       });
     });
   });
-  describe('review before the wallet (review B1, B3)', () => {
+  describe('review before the wallet', () => {
     it('the first click only prepares: it shows the claim, its ETH and gas, and sends nothing', async () => {
       const { result } = setup();
       mockPrepareClaim.mockResolvedValue(prepared(FIRST, { value: BigInt(7) }));
@@ -1211,16 +1212,19 @@ describe('useClaimStakingIncentivesBatch', () => {
       },
     );
 
-    it('sends with less ETH than confirmed without asking again', async () => {
+    it('sends the fresh request with less ETH than confirmed without asking again', async () => {
       const { result } = setup();
+      const first = prepared(FIRST, { value: 9n });
+      const fresh = prepared(FIRST, { value: 8n });
       mockPrepareClaim
-        .mockResolvedValueOnce(prepared(FIRST, { value: BigInt(9) }))
-        .mockResolvedValueOnce(prepared(FIRST, { value: BigInt(8) }));
+        .mockResolvedValueOnce({ ...first, request: { ...first.request, value: 9n } })
+        .mockResolvedValueOnce({ ...fresh, request: { ...fresh.request, value: 8n } });
 
       await act(() => result.current.prepareClaimForStep(FIRST));
       await act(() => result.current.confirmPreparedClaim());
 
       expect(mockWriteContract).toHaveBeenCalledTimes(1);
+      expect(mockWriteContract).toHaveBeenCalledWith({}, { ...fresh.request, value: 8n });
     });
 
     it('stops for review when the first preparation reverts after a concurrent claim', async () => {
@@ -1260,7 +1264,7 @@ describe('useClaimStakingIncentivesBatch', () => {
       expect(mockWriteContract).not.toHaveBeenCalled();
     });
 
-    it('records each target by chain and address (review B5)', async () => {
+    it('records each target by chain and address', async () => {
       mockPrepareClaim.mockResolvedValue(prepared(FIRST));
       const { claim } = setup();
       await claim();
@@ -1298,7 +1302,7 @@ describe('useClaimStakingIncentivesBatch', () => {
     props.checkAvailability.mockResolvedValue({
       status: 'paused',
       reason: 'Governance paused staking claims',
-      observed: { seq: 1 },
+      observed: { seq: 1, blockNumber: 100n },
     });
     await act(() => result.current.prepareClaimForStep(FIRST));
 
@@ -1316,7 +1320,7 @@ describe('useClaimStakingIncentivesBatch', () => {
       const { result, props } = setup();
       await prepareOnly(result, FIRST);
       props.checkAvailability
-        .mockResolvedValueOnce({ status: 'available', observed: { seq: 2 } })
+        .mockResolvedValueOnce({ status: 'available', observed: { seq: 2, blockNumber: 100n } })
         .mockResolvedValueOnce({ status, reason: 'Final check failed', observed: { seq: 3 } });
 
       await act(() => result.current.confirmPreparedClaim());

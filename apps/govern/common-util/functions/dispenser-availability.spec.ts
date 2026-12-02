@@ -2,12 +2,13 @@ import {
   DispenserPause,
   TREASURY_PAUSED,
   TREASURY_UNPAUSED,
-  UNVERIFIED_MESSAGE,
-  checkActionAvailability,
-  getActionAvailability,
+  checkStakingClaimAvailability,
+  getStakingClaimAvailability,
   isNewerObservation,
   readPauseReadings,
 } from './dispenser-availability';
+
+import { UNVERIFIED_MESSAGE } from 'common-util/constants/availability';
 
 const mockReadContracts = jest.fn();
 const mockReadContract = jest.fn();
@@ -39,47 +40,22 @@ const ALL_DISPENSER_STATES = [
   DispenserPause.AllPaused,
 ];
 
-describe('getActionAvailability', () => {
-  // Expected statuses transcribed from the verified production Dispenser's pause checks.
-  const cases: [string, DispenserPause, number, 'available' | 'paused'][] = [];
-  for (const dispenserPaused of ALL_DISPENSER_STATES) {
-    for (const treasuryPaused of [TREASURY_UNPAUSED, TREASURY_PAUSED]) {
-      const treasuryBlocks = treasuryPaused === TREASURY_PAUSED;
-      const stakingBlocked =
-        treasuryBlocks ||
-        dispenserPaused === DispenserPause.StakingIncentivesPaused ||
-        dispenserPaused === DispenserPause.AllPaused;
-      const devBlocked =
-        treasuryBlocks ||
-        dispenserPaused === DispenserPause.DevIncentivesPaused ||
-        dispenserPaused === DispenserPause.AllPaused;
-      cases.push([
-        'claimStakingIncentives',
-        dispenserPaused,
-        treasuryPaused,
-        stakingBlocked ? 'paused' : 'available',
-      ]);
-      cases.push([
-        'claimOwnerIncentives',
-        dispenserPaused,
-        treasuryPaused,
-        devBlocked ? 'paused' : 'available',
-      ]);
-      cases.push(['retain', dispenserPaused, treasuryPaused, 'available']);
-    }
-  }
-
-  it.each(cases)('%s with Dispenser=%i Treasury=%i is %s', (action, d, t, expected) => {
-    const result = getActionAvailability(action as Parameters<typeof getActionAvailability>[0], {
-      dispenserPaused: d,
-      treasuryPaused: t,
-    });
-    expect(result.status).toBe(expected);
+describe('getStakingClaimAvailability', () => {
+  it.each<[DispenserPause, number, string]>([
+    [DispenserPause.Unpaused, TREASURY_UNPAUSED, 'available'],
+    [DispenserPause.DevIncentivesPaused, TREASURY_UNPAUSED, 'available'],
+    [DispenserPause.StakingIncentivesPaused, TREASURY_UNPAUSED, 'paused'],
+    [DispenserPause.AllPaused, TREASURY_UNPAUSED, 'paused'],
+    ...ALL_DISPENSER_STATES.map(
+      (state) => [state, TREASURY_PAUSED, 'paused'] as [DispenserPause, number, string],
+    ),
+  ])('with Dispenser=%i Treasury=%i is %s', (dispenserPaused, treasuryPaused, expected) => {
+    expect(getStakingClaimAvailability({ dispenserPaused, treasuryPaused }).status).toBe(expected);
   });
 
   it('keeps staking claims available while only developer incentives are paused', () => {
     expect(
-      getActionAvailability('claimStakingIncentives', {
+      getStakingClaimAvailability({
         dispenserPaused: DispenserPause.DevIncentivesPaused,
         treasuryPaused: TREASURY_UNPAUSED,
       }),
@@ -87,7 +63,7 @@ describe('getActionAvailability', () => {
   });
 
   it('names the Dispenser as the cause of a staking pause', () => {
-    const result = getActionAvailability('claimStakingIncentives', {
+    const result = getStakingClaimAvailability({
       dispenserPaused: DispenserPause.StakingIncentivesPaused,
       treasuryPaused: TREASURY_UNPAUSED,
     });
@@ -96,7 +72,7 @@ describe('getActionAvailability', () => {
   });
 
   it('names the Treasury as the cause when only the Treasury is paused', () => {
-    const result = getActionAvailability('claimStakingIncentives', {
+    const result = getStakingClaimAvailability({
       dispenserPaused: DispenserPause.Unpaused,
       treasuryPaused: TREASURY_PAUSED,
     });
@@ -108,7 +84,7 @@ describe('getActionAvailability', () => {
     [DispenserPause.Unpaused, 0],
     [DispenserPause.Unpaused, 3],
   ])('treats unknown pause values (Dispenser=%i Treasury=%i) as unverified', (d, t) => {
-    const result = getActionAvailability('claimStakingIncentives', {
+    const result = getStakingClaimAvailability({
       dispenserPaused: d,
       treasuryPaused: t,
     });
@@ -144,7 +120,7 @@ describe('readPauseReadings', () => {
     );
   });
 
-  // Regression (review A1): the Treasury flag must belong to the Treasury bound at the same block.
+  // Regression: the Treasury flag must belong to the Treasury bound at the same block.
   it('reads both pause flags and the Treasury binding at one block', async () => {
     mockReadContracts.mockResolvedValue([0, '0x1111111111111111111111111111111111111111']);
     mockReadContract.mockResolvedValue(1);
@@ -172,11 +148,11 @@ describe('readPauseReadings', () => {
       .mockResolvedValueOnce([2, '0x1111111111111111111111111111111111111111']);
     mockReadContract.mockResolvedValue(1);
 
-    await expect(checkActionAvailability('claimStakingIncentives')).resolves.toMatchObject({
+    await expect(checkStakingClaimAvailability()).resolves.toMatchObject({
       status: 'available',
       observed: { blockNumber: 100n },
     });
-    await expect(checkActionAvailability('claimStakingIncentives')).resolves.toMatchObject({
+    await expect(checkStakingClaimAvailability()).resolves.toMatchObject({
       status: 'paused',
       observed: { blockNumber: 101n },
     });
@@ -187,7 +163,7 @@ describe('readPauseReadings', () => {
     jest.spyOn(console, 'error').mockImplementation(() => undefined);
     mockGetBlock.mockRejectedValue(new Error('RPC down'));
 
-    const result = await checkActionAvailability('claimStakingIncentives');
+    const result = await checkStakingClaimAvailability();
 
     expect(result.status).toBe('unverified');
     expect(mockReadContracts).not.toHaveBeenCalled();
@@ -223,14 +199,14 @@ describe('observation order', () => {
     mockGetBlock.mockResolvedValue({ number: BigInt(7) });
     mockReadContracts.mockResolvedValue([0, '0x1111111111111111111111111111111111111111']);
     mockReadContract.mockResolvedValue(1);
-    const first = await checkActionAvailability('claimStakingIncentives');
-    const second = await checkActionAvailability('claimStakingIncentives');
+    const first = await checkStakingClaimAvailability();
+    const second = await checkStakingClaimAvailability();
     expect(first.observed.blockNumber).toBe(BigInt(7));
     expect(second.observed.seq).toBeGreaterThan(first.observed.seq);
   });
 });
 
-describe('checkActionAvailability', () => {
+describe('checkStakingClaimAvailability', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     jest.spyOn(console, 'error').mockImplementation(() => undefined);
@@ -240,7 +216,7 @@ describe('checkActionAvailability', () => {
   it('is unverified, not available, when the Dispenser read fails', async () => {
     mockGetBlock.mockResolvedValue({ number: BigInt(100) });
     mockReadContracts.mockRejectedValue(new Error('RPC down'));
-    const result = await checkActionAvailability('claimStakingIncentives');
+    const result = await checkStakingClaimAvailability();
     expect(result.status).toBe('unverified');
     expect(result.status === 'unverified' && result.reason).toContain(UNVERIFIED_MESSAGE);
   });
@@ -249,7 +225,7 @@ describe('checkActionAvailability', () => {
     mockGetBlock.mockResolvedValue({ number: BigInt(100) });
     mockReadContracts.mockResolvedValue([0, '0xa0DA53447C0f6C4987964d8463da7e6628B30f82']);
     mockReadContract.mockRejectedValue(new Error('execution reverted'));
-    const result = await checkActionAvailability('claimStakingIncentives');
+    const result = await checkStakingClaimAvailability();
     expect(result.status).toBe('unverified');
   });
 
@@ -257,7 +233,7 @@ describe('checkActionAvailability', () => {
     mockGetBlock.mockResolvedValue({ number: BigInt(100) });
     mockReadContracts.mockResolvedValue([0, '0xa0DA53447C0f6C4987964d8463da7e6628B30f82']);
     mockReadContract.mockResolvedValue(1);
-    await expect(checkActionAvailability('claimStakingIncentives')).resolves.toEqual({
+    await expect(checkStakingClaimAvailability()).resolves.toEqual({
       status: 'available',
       observed: { seq: expect.any(Number), blockNumber: BigInt(100) },
     });

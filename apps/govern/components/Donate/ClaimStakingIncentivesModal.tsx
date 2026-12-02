@@ -19,6 +19,7 @@ import type { StakingContract } from 'types';
 
 import { ClaimAvailabilityAlert, isClaimAvailable } from './ClaimAvailabilityAlert';
 import { NextStep, PlanSummary, PreparedClaimPanel, TargetsTable } from './ClaimPlanPreview';
+import { UnreadableWalletRecovery } from './UnreadableWalletRecovery';
 import { PendingWalletRecovery } from './PendingWalletRecovery';
 import { StakingIncentivesModalContainer } from './styles';
 
@@ -68,6 +69,12 @@ const notifyClaimNotice = (notice: ClaimNotice, batchNumber: number) => {
       return;
     case 'reverted-after-simulation':
       notifyError(`Claim transaction ${batchNumber} failed on-chain`, FAILED_ON_CHAIN_HINT);
+      return;
+    case 'tracking-not-saved':
+      notifyWarning(
+        'Transaction sent but tracking could not be saved',
+        `Check your wallet for ${notice.hash} if you reload this page.`,
+      );
       return;
     case 'nonce-consumed':
       notifyWarning(
@@ -132,6 +139,7 @@ export const ClaimStakingIncentivesModal = ({ onClose }: ClaimStakingIncentivesM
     dismissPendingClaim,
     claimButtonState,
     pendingHash,
+    unreadableSnapshot,
     canDismissPendingClaim,
   } = useClaimStakingIncentivesBatch({
     checkAvailability: checkNow,
@@ -177,6 +185,7 @@ export const ClaimStakingIncentivesModal = ({ onClose }: ClaimStakingIncentivesM
   return (
     <Modal {...modalProps} onCancel={handleClose}>
       <ClaimAvailabilityAlert availability={availability} />
+      {unreadableSnapshot != null && <UnreadableWalletRecovery snapshot={unreadableSnapshot} />}
       {(pendingHash || canDismissPendingClaim) && (
         <Space direction="vertical" size={4}>
           {pendingHash && (

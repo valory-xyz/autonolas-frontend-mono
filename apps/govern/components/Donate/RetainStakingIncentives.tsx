@@ -4,9 +4,10 @@ import { useAccount } from 'wagmi';
 
 import { notifyError, notifySuccess, notifyWarning } from 'libs/util-functions/src';
 import { type RetainNotice, useRetain } from 'hooks/useRetain';
-import { UNVERIFIED_MESSAGE } from 'common-util/functions/retain';
+import { UNVERIFIED_MESSAGE } from 'common-util/constants/availability';
 
 import { formatOlas } from './ClaimPlanPreview';
+import { UnreadableWalletRecovery } from './UnreadableWalletRecovery';
 import { PendingWalletRecovery } from './PendingWalletRecovery';
 
 const { Text, Paragraph } = Typography;
@@ -53,6 +54,12 @@ export const notifyRetainNotice = (notice: RetainNotice) => {
     case 'wallet-rejected':
       notifyWarning('Retain cancelled in your wallet');
       return;
+    case 'tracking-not-saved':
+      notifyWarning(
+        'Transaction sent but tracking could not be saved',
+        `Check your wallet for ${notice.hash} if you reload this page.`,
+      );
+      return;
     case 'nonce-consumed':
       notifyWarning(
         'The earlier retain can no longer be included',
@@ -92,6 +99,7 @@ export const RetainModal = ({ onClose }: { onClose: () => void }) => {
     cancelPreparation,
     refresh,
     pendingHash,
+    unreadableSnapshot,
     canDismissPendingRetain,
     dismissPendingRetain,
     buttonState,
@@ -112,6 +120,7 @@ export const RetainModal = ({ onClose }: { onClose: () => void }) => {
           pays nothing to the caller. It has no pause check of its own.
         </Paragraph>
 
+        {unreadableSnapshot != null && <UnreadableWalletRecovery snapshot={unreadableSnapshot} />}
         {pendingHash && (
           <>
             <Text type="warning">{`Transaction ${pendingHash} is still pending.`}</Text>

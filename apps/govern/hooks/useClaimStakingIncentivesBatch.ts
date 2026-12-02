@@ -85,6 +85,7 @@ export type ClaimButtonState = 'idle' | 'preparing' | 'pending';
 export type ClaimNotice =
   | ClaimError
   | { kind: 'nonce-consumed'; hash: Hex }
+  | { kind: 'tracking-not-saved'; hash: Hex }
   | { kind: 'still-pending'; hash: Hex; timedOut: boolean }
   | { kind: 'already-in-flight'; message: string }
   | { kind: 'refresh-failed'; message: string }
@@ -144,7 +145,7 @@ export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatc
   const pendingClaims =
     useAppSelector((state) => (account ? state.govern.pendingClaims[account] : undefined)) ??
     NO_PENDING_CLAIMS;
-  const sharedRequest = useSharedWalletRequest(account);
+  const { request: sharedRequest, unreadableSnapshot } = useSharedWalletRequest(account);
   const pendingHash = pendingClaims.find(isSent)?.hash ?? sharedRequest?.hash;
   const unconfirmed = pendingClaims.filter(isSent).filter(({ status }) => status === 'unconfirmed');
   const unconfirmedKey = unconfirmed
@@ -466,6 +467,7 @@ export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatc
       }
       hash = sent.hash;
       writeOwnEntry({ status: 'waiting', hash, claimedThrough });
+      if (!sent.hashSaved) onNotice({ kind: 'tracking-not-saved', hash });
       const sentHash = hash;
       void readTransactionIdentity(publicClient, sentHash)
         .then((transaction) => {
@@ -565,7 +567,8 @@ export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatc
     dismissable.forEach(({ run }) => setPending(account, run, null));
   };
 
-  const isPending = phase !== 'idle' || pendingClaims.length > 0;
+  const isPending =
+    phase !== 'idle' || pendingClaims.length > 0 || !!sharedRequest || unreadableSnapshot !== null;
   const claimButtonState: ClaimButtonState =
     phase === 'preparing' ? 'preparing' : isPending ? 'pending' : 'idle';
 
@@ -577,6 +580,7 @@ export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatc
     dismissPendingClaim,
     claimButtonState,
     pendingHash,
+    unreadableSnapshot,
     canDismissPendingClaim,
   };
 };

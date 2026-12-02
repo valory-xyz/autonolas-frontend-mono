@@ -20,7 +20,7 @@ import { RETAIN_RECEIPT_POLL_MS, useRetain } from './useRetain';
 
 const ACCOUNT: Address = '0x00000000000000000000000000000000000000aa';
 const DISPENSER: Address = '0x78Bd94F48CAe623CC74828eCbFEBE3bDF428D83D';
-const HASH = '0xretainhash' as Hex;
+const HASH = `0x${'c'.repeat(64)}` as Hex;
 const E = BigInt(10) ** BigInt(18);
 
 jest.mock('wagmi', () => ({ useAccount: () => ({ address: ACCOUNT }) }));
@@ -181,7 +181,7 @@ describe('useRetain flow', () => {
     expect(pending()).toBeUndefined();
   });
 
-  // Regression (review B6): the receipt is reconciled, not just reported.
+  // Regression: the receipt is reconciled, not just reported.
   it('flags a receipt whose Retained amount differs from the confirmed preview', async () => {
     const { result, onNotice } = await setup();
     mockGetRetainedAmount.mockReturnValue(BigInt(1));
@@ -250,7 +250,7 @@ describe('useRetain flow', () => {
     expect(result.current.revision).toEqual({ before, after });
   });
 
-  // Regression (review B6): a changed expected return alone also stops dispatch.
+  // Regression: a changed expected return alone also stops dispatch.
   it('does not open the wallet when only the expected return changed', async () => {
     const { result, onNotice } = await setup();
     mockReadRetainState.mockResolvedValue(state({ epochs: [epoch(51, E / BigInt(2)), epoch(52)] }));
@@ -417,7 +417,7 @@ describe('useRetain flow', () => {
     expect(pending()).toBeUndefined();
   });
 });
-describe('useRetain across reloads (review B7)', () => {
+describe('useRetain across reloads', () => {
   const EXPECTED = { fromEpoch: 51, toEpoch: 52, expectedReturn: (BigInt(25) * E).toString() };
 
   it('refuses a retain while a persisted one is unresolved, then reconciles its receipt', async () => {

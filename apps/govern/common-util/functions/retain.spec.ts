@@ -37,6 +37,7 @@ jest.mock('libs/util-functions/src/lib/estimateGasWithBuffer', () => ({
 const E = BigInt(10) ** BigInt(18);
 const ACCOUNT: Address = '0x00000000000000000000000000000000000000aa';
 const OTHER_DISPENSER: Address = '0x5650300fCBab43A0D7D02F8Cb5d0f039402593f0';
+const RETAINER_HASH = `0x${'d'.repeat(64)}` as const;
 const RETAINER = `0x${'0'.repeat(60)}dead` as Hex;
 
 const epoch = (overrides: Partial<RetainEpoch> & Pick<RetainEpoch, 'epoch'>): RetainEpoch => ({
@@ -195,7 +196,7 @@ describe('getRetainedAmount', () => {
 describe('readRetainState', () => {
   it('reads the cursor, epoch data and checkpointed weights', async () => {
     mockReadContracts
-      .mockResolvedValueOnce(['0xhash', RETAINER, BigInt(1), 52, DISPENSER_ADDRESS])
+      .mockResolvedValueOnce([RETAINER_HASH, RETAINER, BigInt(1), 52, DISPENSER_ADDRESS])
       .mockResolvedValueOnce([BigInt(51)])
       .mockResolvedValueOnce([[BigInt(100) * E, BigInt(0)], BigInt(1700000000), false]);
     mockSimulateContract.mockResolvedValue({
@@ -231,7 +232,7 @@ describe('readRetainState', () => {
 
   it('skips the epoch reads when there is nothing to retain', async () => {
     mockReadContracts
-      .mockResolvedValueOnce(['0xhash', RETAINER, BigInt(1), 53, DISPENSER_ADDRESS])
+      .mockResolvedValueOnce([RETAINER_HASH, RETAINER, BigInt(1), 53, DISPENSER_ADDRESS])
       .mockResolvedValueOnce([BigInt(53)]);
     await expect(readRetainState(ACCOUNT)).resolves.toMatchObject({ cursor: 53, epochs: [] });
     expect(mockSimulateContract).not.toHaveBeenCalled();

@@ -169,7 +169,7 @@ describe('useClaimableNomineesBatches plan', () => {
     expect(store.getState().govern.pendingClaims[ACCOUNT]).toHaveLength(1);
   });
 
-  it('keeps the cursors of one address on two chains apart (review B5)', async () => {
+  it('keeps the cursors of one address on two chains apart', async () => {
     store.dispatch(recordOwnClaims({ [nomineeKey(137, A)]: 42 }));
     mockReadInputs.mockResolvedValue(inputs([{ target: A, cursor: 40, values: [3, 0, 5] }]));
     const { result } = await setup();

@@ -61,6 +61,7 @@ export type RetainNotice =
   | { kind: 'wallet-rejected' }
   | { kind: 'settled-elsewhere' }
   | { kind: 'nonce-consumed'; hash: Hex }
+  | { kind: 'tracking-not-saved'; hash: Hex }
   | { kind: 'still-pending'; hash: Hex }
   | { kind: 'reverted'; hash: Hex }
   | ({ kind: 'confirmed' } & RetainReconciliation)
@@ -135,7 +136,7 @@ export const useRetain = ({
   const pending = useAppSelector((state) =>
     account ? state.govern.pendingRetains[account] : undefined,
   );
-  const sharedRequest = useSharedWalletRequest(account);
+  const { request: sharedRequest, unreadableSnapshot } = useSharedWalletRequest(account);
   const pendingHash = pending && 'hash' in pending ? pending.hash : sharedRequest?.hash;
   /** The preview the user saw, and the one a recheck found instead, until they retain again. */
   const [revision, setRevision] = useState<{
@@ -317,6 +318,7 @@ export const useRetain = ({
       hash = sent.hash;
       const expected = sent.validated;
       write({ status: 'waiting', hash, expected, requestId: sent.id });
+      if (!sent.hashSaved) onNotice({ kind: 'tracking-not-saved', hash });
       const sentHash = hash;
       void readTransactionIdentity(publicClient, sentHash)
         .then((transaction) => {
@@ -403,6 +405,8 @@ export const useRetain = ({
     dispatch(setPendingRetain({ account, pending: null }));
   };
 
+  const isPending = phase !== 'idle' || !!pending || !!sharedRequest || unreadableSnapshot !== null;
+
   return {
     availability,
     preview,
@@ -411,10 +415,10 @@ export const useRetain = ({
     cancelPreparation,
     refresh: refreshReportingFailure,
     pendingHash,
+    unreadableSnapshot,
     canDismissPendingRetain,
     revision,
     dismissPendingRetain,
-    buttonState:
-      phase === 'preparing' ? 'preparing' : phase !== 'idle' || pending ? 'pending' : 'idle',
+    buttonState: phase === 'preparing' ? 'preparing' : isPending ? 'pending' : 'idle',
   } as const;
 };

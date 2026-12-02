@@ -2,34 +2,7 @@ import type { Hex } from 'viem';
 
 import type { ClaimBatch } from './staking-incentives-claim';
 
-/**
- * Builds the default claim plan from each staking target's unprocessed epochs.
- *
- * Contract facts this relies on (new Dispenser, verified source `contracts/Dispenser.sol`):
- * - A claim processes the epochs `[cursor, min(cursor + numClaimedEpochs, bound))` of every target
- *   in it, where `cursor = mapLastClaimedStakingEpochs(target)` and `bound` is the current epoch,
- *   or the removal epoch for a removed nominee, whichever is lower. `numClaimedEpochs` may not
- *   exceed `maxNumClaimingEpochs`, so reaching epoch `e` needs every epoch from the cursor to `e`
- *   processed first, in order.
- * - An epoch with zero total vote weight returns its whole staking incentive to inflation, once:
- *   the first claim (or `retain()`) that processes it sets `mapZeroWeightEpochRefunded`, and later
- *   ones skip it.
- * - Every target in a claim must have unprocessed epochs left, or the whole claim reverts.
- *
- * Plan rules:
- * - An epoch has an effect when it pays a staking incentive or returns an amount to inflation.
- * - A target is planned up to its last epoch with an effect. Earlier epochs without one are kept,
- *   because the cursor must pass them; epochs after it are left out (no trailing cleanup).
- * - A target with no effect in any epoch is left out (a wholly zero-effect range).
- * - Steps run in cursor order: step `r` advances every planned target by one window. A target's
- *   final window is shortened to end at its last epoch with an effect, so a claim never advances
- *   a cursor past epochs nobody needs processed; targets that need different final windows go in
- *   different transactions (each transaction has one `numClaimedEpochs`).
- * - A target whose quote does not cover its whole range is unverified: it is shown, with the
- *   reason, but never planned, so no step in the default send path rests on an incomplete quote.
- * - Withheld OLAS a chain holds covers that chain's incentives first; the covered part is
- *   returned to staking inflation (`_calculateStakingIncentivesBatch`), step by step in order.
- */
+/** Builds a claim plan in cursor order, assigning shared refunds to their first transaction. */
 
 export type EpochEffect = {
   epoch: number;
@@ -65,8 +38,6 @@ export type PlanEntry = {
   returnAmount: bigint;
   /** No payment and no return: processed only to move the cursor on. */
   isCursorAdvanceOnly: boolean;
-  /** Part of this window was not quoted. */
-  isUnverified: boolean;
 };
 
 export type PlanStep = {
@@ -79,10 +50,7 @@ export type PlanStep = {
   /** Withheld OLAS used per chain, which the Dispenser also returns to staking inflation. */
   withheldReturns: { chainId: number; amount: bigint }[];
   withheldReturn: bigint;
-  isUnverified: boolean;
 };
-
-export type TargetPlanStatus = 'planned' | 'no-effect' | 'unverified';
 
 export type TargetPlan = {
   target: Hex;
@@ -90,7 +58,6 @@ export type TargetPlan = {
   cursor: number;
   bound: number;
   removedEpoch: number;
-  status: TargetPlanStatus;
   /** Last epoch with an effect, if any. */
   lastEffectEpoch: number | null;
   /** Epochs before `lastEffectEpoch` that only advance the cursor. */
@@ -102,8 +69,10 @@ export type TargetPlan = {
   stepCount: number;
   incentive: bigint;
   returnAmount: bigint;
-  unverifiedReason: string | null;
-};
+} & (
+  | { status: 'planned' | 'no-effect'; unverifiedReason: null }
+  | { status: 'unverified'; unverifiedReason: string }
+);
 
 export type ClaimPlan = {
   steps: PlanStep[];
@@ -335,7 +304,6 @@ export const buildClaimPlan = ({
         toEpoch,
         ...sum,
         isCursorAdvanceOnly: !hasEffect(sum.incentive, sum.returnAmount),
-        isUnverified: false,
       };
     });
     const chainIds = [...new Set(entries.map((e) => e.chainId))];
@@ -361,7 +329,6 @@ export const buildClaimPlan = ({
       returnAmount: entries.reduce((s, e) => s + e.returnAmount, ZERO),
       withheldReturns,
       withheldReturn: withheldReturns.reduce((s, w) => s + w.amount, ZERO),
-      isUnverified: false,
     };
   });
 

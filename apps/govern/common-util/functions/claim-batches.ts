@@ -4,27 +4,20 @@ import type { PlanEntry } from './historical-claim-plan';
 import { type NomineeKey, nomineeKey } from './nominee-key';
 import type { ClaimBatch } from './staking-incentives-claim';
 
-/**
- * How a refresh changes the shown list:
- * - `none`: not at all;
- * - `own-claims`: only as this user's recorded claims explain (cursors moved by them, or claims
- *   recorded since the list was built while the read lags them), so the list re-indexes;
- * - `concurrent`: past what those claims explain (someone else claimed meanwhile), or with no
- *   earlier cursors to compare against.
- */
+/** Classifies refreshed cursors against the last-read and locally confirmed cursors. */
 export type CursorChange = 'none' | 'own-claims' | 'concurrent';
 
 /**
  * One claim transaction as the user reviewed it: the batch, the epochs it processes per target,
  * and its economic effects. The prepared transaction is compared with this before the wallet
- * opens (see `diffPreparedClaim`).
+ * opens (see `diffClaim`).
  */
 export type ClaimStep = {
   batch: ClaimBatch;
   numClaimedEpochs: number;
   entries: Pick<
     PlanEntry,
-    'target' | 'chainId' | 'fromEpoch' | 'toEpoch' | 'incentive' | 'returnAmount' | 'isUnverified'
+    'target' | 'chainId' | 'fromEpoch' | 'toEpoch' | 'incentive' | 'returnAmount'
   >[];
   /** Withheld OLAS per chain this step uses, returned to staking inflation. */
   withheldReturns: { chainId: number; amount: bigint }[];

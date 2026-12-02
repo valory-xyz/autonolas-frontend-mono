@@ -23,6 +23,7 @@ jest.mock('wagmi', () => ({ useAccount: () => ({ isConnected: true }) }));
 jest.mock('common-util/config/wagmi', () => ({ wagmiConfig: {} }));
 
 jest.mock('./PendingWalletRecovery', () => ({ PendingWalletRecovery: () => null }));
+jest.mock('./UnreadableWalletRecovery', () => ({ UnreadableWalletRecovery: () => null }));
 
 const E = BigInt(10) ** BigInt(18);
 type RetainHook = ReturnType<typeof useRetain>;
@@ -105,7 +106,7 @@ describe('<RetainModal />', () => {
     expect(screen.getByRole('button', { name: RETAIN_BUTTON })).toBeDisabled();
   });
 
-  it('shows what changed when the recheck before dispatch revised the preview (review B6)', () => {
+  it('shows what changed when the recheck before dispatch revised the preview', () => {
     mockHook.current = {
       revision: {
         before: { fromEpoch: 50, toEpoch: 51, expectedReturn: BigInt(25) * E },
@@ -151,7 +152,7 @@ describe('notifyRetainNotice', () => {
     );
   });
 
-  it('warns about a confirmed retain that did not match its preview (review B6)', () => {
+  it('warns about a confirmed retain that did not match its preview', () => {
     notifyRetainNotice({ ...confirmed, returned: E, cursorAfter: 51, matches: false });
     expect(notifyWarning).toHaveBeenCalledWith(
       'Retain confirmed, but not as previewed',

@@ -2,6 +2,7 @@ import { useSyncExternalStore } from 'react';
 import type { Address } from 'viem';
 
 import {
+  UnreadableWalletRequest,
   parseWalletRequest,
   subscribeWalletRequests,
   walletRequestSnapshot,
@@ -16,9 +17,9 @@ export const useSharedWalletRequest = (account?: Address) => {
     emptySnapshot,
   );
   try {
-    return parseWalletRequest(snapshot);
-  } catch {
-    // The signing check will report invalid persisted state and withhold the wallet request.
-    return null;
+    return { request: parseWalletRequest(snapshot), unreadableSnapshot: null };
+  } catch (error) {
+    if (!(error instanceof UnreadableWalletRequest)) throw error;
+    return { request: null, unreadableSnapshot: snapshot };
   }
 };

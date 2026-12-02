@@ -279,7 +279,7 @@ describe('buildClaimPlan', () => {
     ]);
   });
 
-  // Regression (review B2): an incomplete quote never reaches the default send path.
+  // Regression: an incomplete quote never reaches the default send path.
   it('keeps a target with an incomplete quote out of the plan, with its reason', () => {
     const result = plan([
       history({
@@ -301,7 +301,6 @@ describe('buildClaimPlan', () => {
       }),
     ]);
     expect(result.steps.flatMap((s) => s.entries.map((e) => e.target))).toEqual([T2]);
-    expect(result.steps.every((s) => !s.isUnverified)).toBe(true);
     expect(result.isComplete).toBe(false);
     expect(result.targets.find((t) => t.target === T1)).toMatchObject({
       status: 'unverified',
@@ -317,7 +316,7 @@ describe('buildClaimPlan', () => {
     expect(result.targets[0].unverifiedReason).toBe('Quoted 1 of 4 unprocessed epochs.');
   });
 
-  // Regression (review B4): the final window ends at the last epoch with an effect.
+  // Regression: the final window ends at the last epoch with an effect.
   it('shortens the final window instead of advancing past the last value', () => {
     const result = plan(
       [
@@ -377,7 +376,7 @@ describe('buildClaimPlan', () => {
     ]);
   });
 
-  // Regression (review B3): withheld credit is an accounting return of the claim.
+  // Regression: withheld credit is an accounting return of the claim.
   it('returns withheld OLAS per chain, consumed in step order', () => {
     const result = buildClaimPlan({
       histories: [

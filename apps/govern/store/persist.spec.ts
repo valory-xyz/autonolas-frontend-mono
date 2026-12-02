@@ -1,19 +1,22 @@
-import { configureStore } from '@reduxjs/toolkit';
-import type { Address } from 'viem';
+import type { Address, Hex } from 'viem';
 
+import { installSharedWalletTestBrowser } from 'common-util/functions/shared-wallet-request.test-utils';
 import { nomineeKey } from 'common-util/functions/nominee-key';
 
-import { type GovernPersistedState, governReducer, governSlice, setPendingClaim } from './govern';
+import { type GovernPersistedState, recordOwnClaims, setPendingClaim } from './govern';
 import {
   CLAIM_STATE_STORAGE_KEY,
   loadPersistedClaimState,
   mergePersistedClaimChanges,
   normalisePersisted,
+  persistClaimChanges,
   savePersistedClaimState,
 } from './persist';
 
 const ACCOUNT: Address = '0x00000000000000000000000000000000000000aa';
 const KEY = nomineeKey(100, '0x00000000000000000000000000000000000000cc');
+const CLAIM_HASH: Hex = `0x${'a'.repeat(64)}`;
+const RETAIN_HASH: Hex = `0x${'b'.repeat(64)}`;
 const EXPECTED = { fromEpoch: 50, toEpoch: 51, expectedReturn: '25' };
 
 const memoryStorage = () => {
@@ -26,7 +29,7 @@ const memoryStorage = () => {
   };
 };
 
-describe('persisted claim state (review B7)', () => {
+describe('persisted claim state', () => {
   it('drops what never reached the wallet and marks waiting transactions for reconciliation', () => {
     expect(
       normalisePersisted({
@@ -34,11 +37,11 @@ describe('persisted claim state (review B7)', () => {
           [ACCOUNT]: [
             { run: 1, status: 'preparing' },
             { run: 2, status: 'sending', claimedThrough: { [KEY]: 41 } },
-            { run: 3, status: 'waiting', hash: '0xa', claimedThrough: { [KEY]: 41 } },
+            { run: 3, status: 'waiting', hash: CLAIM_HASH, claimedThrough: { [KEY]: 41 } },
           ],
         },
         pendingRetains: {
-          [ACCOUNT]: { status: 'waiting', hash: '0xb', expected: EXPECTED },
+          [ACCOUNT]: { status: 'waiting', hash: RETAIN_HASH, expected: EXPECTED },
         },
         ownClaimedThrough: { [KEY]: 40 },
       }),
@@ -46,10 +49,12 @@ describe('persisted claim state (review B7)', () => {
       pendingClaims: {
         [ACCOUNT]: [
           { run: 2, status: 'sending', claimedThrough: { [KEY]: 41 } },
-          { run: 3, status: 'unconfirmed', hash: '0xa', claimedThrough: { [KEY]: 41 } },
+          { run: 3, status: 'unconfirmed', hash: CLAIM_HASH, claimedThrough: { [KEY]: 41 } },
         ],
       },
-      pendingRetains: { [ACCOUNT]: { status: 'unconfirmed', hash: '0xb', expected: EXPECTED } },
+      pendingRetains: {
+        [ACCOUNT]: { status: 'unconfirmed', hash: RETAIN_HASH, expected: EXPECTED },
+      },
       ownClaimedThrough: { [KEY]: 40 },
     });
   });
@@ -61,27 +66,99 @@ describe('persisted claim state (review B7)', () => {
     ).toEqual({});
   });
 
-  it('round-trips through storage, so a reloaded store still blocks a duplicate', () => {
-    const storage = memoryStorage();
-    const before = configureStore({ reducer: { govern: governReducer } });
+  it('persists store dispatches under a browser lock and hydrates them after a reload', async () => {
+    installSharedWalletTestBrowser();
+    const locks = window.navigator.locks;
+    const lockRequest = jest.spyOn(locks, 'request');
+    const loadStore = () => {
+      let loaded: typeof import('./index').store | undefined;
+      jest.isolateModules(() => {
+        loaded = jest.requireActual<typeof import('./index')>('./index').store;
+      });
+      if (!loaded) throw new Error('Expected the store to load');
+      return loaded;
+    };
+
+    const before = loadStore();
     before.dispatch(
       setPendingClaim({
         account: ACCOUNT,
         run: 9,
-        pending: { status: 'waiting', hash: '0xa', claimedThrough: { [KEY]: 41 } },
+        pending: { status: 'waiting', hash: CLAIM_HASH, claimedThrough: { [KEY]: 41 } },
       }),
     );
-    const { pendingClaims, pendingRetains, ownClaimedThrough } = before.getState().govern;
-    savePersistedClaimState({ pendingClaims, pendingRetains, ownClaimedThrough }, storage);
+    before.dispatch(recordOwnClaims({ [KEY]: 40 }));
+    await locks.request(CLAIM_STATE_STORAGE_KEY, () => undefined);
+    expect(lockRequest).toHaveBeenCalledTimes(3);
 
-    const persisted = loadPersistedClaimState(storage);
-    const reloaded = configureStore({
-      reducer: { govern: governReducer },
-      preloadedState: { govern: { ...governSlice.getInitialState(), ...persisted } },
+    const reloaded = loadStore().getState().govern;
+    expect(reloaded.pendingClaims[ACCOUNT]).toEqual([
+      { run: 9, status: 'unconfirmed', hash: CLAIM_HASH, claimedThrough: { [KEY]: 41 } },
+    ]);
+    expect(reloaded.ownClaimedThrough).toEqual({ [KEY]: 40 });
+  });
+
+  it('drops individual damaged records while keeping valid work and cursors', () => {
+    expect(
+      normalisePersisted({
+        pendingClaims: {
+          [ACCOUNT]: [
+            null,
+            { run: 1, status: 'unconfirmed', hash: 'broken' },
+            { run: 2, status: 'waiting', hash: CLAIM_HASH, claimedThrough: { [KEY]: 41 } },
+          ],
+          '0x00000000000000000000000000000000000000bb': null,
+        },
+        pendingRetains: { [ACCOUNT]: { status: 'waiting', hash: RETAIN_HASH, expected: EXPECTED } },
+        ownClaimedThrough: { bad: 15, [KEY]: 40 },
+      }),
+    ).toEqual({
+      pendingClaims: {
+        [ACCOUNT]: [
+          { run: 2, status: 'unconfirmed', hash: CLAIM_HASH, claimedThrough: { [KEY]: 41 } },
+        ],
+      },
+      pendingRetains: {
+        [ACCOUNT]: { status: 'unconfirmed', hash: RETAIN_HASH, expected: EXPECTED },
+      },
+      ownClaimedThrough: { [KEY]: 40 },
     });
+  });
 
-    expect(reloaded.getState().govern.pendingClaims[ACCOUNT]).toEqual([
-      { run: 9, status: 'unconfirmed', hash: '0xa', claimedThrough: { [KEY]: 41 } },
+  it('does not overwrite unreadable storage after a dispatch', async () => {
+    const logError = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    installSharedWalletTestBrowser();
+    window.localStorage.setItem(CLAIM_STATE_STORAGE_KEY, '{broken JSON');
+    const previous = { pendingClaims: {}, pendingRetains: {}, ownClaimedThrough: {} };
+    try {
+      persistClaimChanges(previous, { ...previous, ownClaimedThrough: { [KEY]: 41 } });
+      await window.navigator.locks.request(CLAIM_STATE_STORAGE_KEY, () => undefined);
+      expect(window.localStorage.getItem(CLAIM_STATE_STORAGE_KEY)).toBe('{broken JSON');
+    } finally {
+      logError.mockRestore();
+    }
+  });
+
+  it('keeps the larger cursor when an older tab saves its own claim', () => {
+    const base = { pendingClaims: {}, pendingRetains: {}, ownClaimedThrough: {} };
+    const latest = { ...base, ownClaimedThrough: { [KEY]: 42 } };
+    expect(
+      mergePersistedClaimChanges(latest, base, { ...base, ownClaimedThrough: { [KEY]: 41 } }),
+    ).toEqual(latest);
+  });
+
+  it('round-trips values through the storage interface', () => {
+    const storage = memoryStorage();
+    const state: GovernPersistedState = {
+      pendingClaims: {
+        [ACCOUNT]: [{ run: 9, status: 'waiting', hash: CLAIM_HASH, claimedThrough: { [KEY]: 41 } }],
+      },
+      pendingRetains: {},
+      ownClaimedThrough: {},
+    };
+    savePersistedClaimState(state, storage);
+    expect(loadPersistedClaimState(storage)?.pendingClaims[ACCOUNT]).toEqual([
+      { run: 9, status: 'unconfirmed', hash: CLAIM_HASH, claimedThrough: { [KEY]: 41 } },
     ]);
   });
 
@@ -116,7 +193,7 @@ describe('persisted claim state (review B7)', () => {
       ...empty,
       pendingClaims: {
         [ACCOUNT]: [
-          { run: 1, status: 'unconfirmed', hash: '0xabc', claimedThrough: { [KEY]: 41 } },
+          { run: 1, status: 'unconfirmed', hash: CLAIM_HASH, claimedThrough: { [KEY]: 41 } },
         ],
       },
       ownClaimedThrough: { [KEY]: 40 },
@@ -136,7 +213,7 @@ describe('persisted claim state (review B7)', () => {
     const previous: GovernPersistedState = {
       pendingClaims: {
         [ACCOUNT]: [
-          { run: 1, status: 'unconfirmed', hash: '0xabc', claimedThrough: { [KEY]: 41 } },
+          { run: 1, status: 'unconfirmed', hash: CLAIM_HASH, claimedThrough: { [KEY]: 41 } },
         ],
       },
       pendingRetains: {},
@@ -166,7 +243,7 @@ describe('persisted claim state (review B7)', () => {
               {
                 run: 1,
                 status: 'unconfirmed',
-                hash: '0xabc',
+                hash: CLAIM_HASH,
                 claimedThrough: { [KEY]: 41 },
                 transaction: { from: ACCOUNT, nonce: 3 },
               },

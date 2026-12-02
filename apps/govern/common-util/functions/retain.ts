@@ -6,45 +6,30 @@ import {
   decodeFunctionResult,
   encodeFunctionData,
   isAddressEqual,
+  isHex,
+  size,
   multicall3Abi,
   parseAbi,
   parseEventLogs,
 } from 'viem';
 import { mainnet } from 'viem/chains';
 
-import { DISPENSER, TOKENOMICS, VOTE_WEIGHTING } from 'libs/util-contracts/src/lib/abiAndAddresses';
+import { TOKENOMICS, VOTE_WEIGHTING } from 'libs/util-contracts/src/lib/abiAndAddresses';
 import { estimateGasWithBuffer } from 'libs/util-functions/src/lib/estimateGasWithBuffer';
 
 import { DISPENSER_ADDRESS, VOTE_WEIGHTING_ADDRESS } from 'common-util/constants/addresses';
 import { MAINNET_CHAIN_ID } from 'common-util/constants/chains';
+import { dispenserParams } from 'common-util/config/dispenser';
+import { UNVERIFIED_MESSAGE } from 'common-util/constants/availability';
 import { wagmiConfig } from 'common-util/config/wagmi';
 
-/**
- * `Dispenser.retain()` (new Dispenser, verified source) returns the retainer's share of staking
- * inflation for the epochs `[cursor, min(cursor + maxNumClaimingEpochs, epochCounter))`, where
- * `cursor = mapLastClaimedStakingEpochs(retainerHash)`. Per epoch, skipping epochs already refunded
- * for zero total weight: `stakingIncentive * retainerWeight`, or `stakingIncentive * 1e18` when the
- * total weight is zero; the sum is divided by 1e18 once per call and sent to
- * `Tokenomics.refundFromStaking`.
- *
- * It has no pause check. It reverts when the retainer has no cursor (`ZeroValue`), when the cursor
- * is the current epoch (`Overflow`: nothing to retain), when VoteWeighting cannot checkpoint the
- * retainer, and, for a non-zero return, when Tokenomics does not take refunds from this Dispenser
- * (`ManagerOnly`), which is the case until the protocol is activated.
- */
-
-const ONE = BigInt(10) ** BigInt(18);
+const ONE = 1_000_000_000_000_000_000n;
 const ZERO = BigInt(0);
 const MULTICALL3_ADDRESS = mainnet.contracts.multicall3.address;
 const RETAINER_CHAIN_ID = BigInt(mainnet.id);
 const CHECKPOINT_NOMINEE_ABI = parseAbi([
   'function checkpointNominee(bytes32 account, uint256 chainId)',
 ]);
-const dispenserParams = {
-  address: DISPENSER_ADDRESS,
-  abi: DISPENSER.abi,
-  chainId: MAINNET_CHAIN_ID,
-} as const;
 const tokenomicsParams = {
   address: (TOKENOMICS.addresses as Record<number, Address>)[mainnet.id],
   abi: TOKENOMICS.abi,
@@ -97,10 +82,14 @@ export type RetainPreview = {
 export const previewRetain = (state: RetainState): RetainPreview => {
   const fromEpoch = state.cursor;
   const toEpoch = Math.max(state.cursor, state.epochCounter);
-  const window = state.maxNumClaimingEpochs;
+  const epochsPerTransaction = state.maxNumClaimingEpochs;
   const transactions: RetainTransaction[] = [];
-  for (let start = fromEpoch; start < toEpoch && window > 0; start += window) {
-    const end = Math.min(start + window, toEpoch);
+  for (
+    let start = fromEpoch;
+    start < toEpoch && epochsPerTransaction > 0;
+    start += epochsPerTransaction
+  ) {
+    const end = Math.min(start + epochsPerTransaction, toEpoch);
     const epochs = state.epochs.filter((e) => e.epoch >= start && e.epoch < end);
     if (epochs.length < end - start) break;
     transactions.push({
@@ -113,14 +102,12 @@ export const previewRetain = (state: RetainState): RetainPreview => {
   return {
     fromEpoch,
     toEpoch,
-    epochsPerTransaction: window,
+    epochsPerTransaction,
     transactions,
     totalReturn: transactions.reduce((s, t) => s + t.expectedReturn, ZERO),
     isComplete: covered === toEpoch,
   };
 };
-
-export const UNVERIFIED_MESSAGE = 'Unable to verify availability';
 
 export type RetainAvailability =
   | { status: 'available' }
@@ -185,13 +172,21 @@ export const readRetainState = async (account: Address): Promise<RetainState> =>
         { ...tokenomicsParams, functionName: 'dispenser' },
       ],
     });
+  if (
+    !isHex(retainerHash) ||
+    size(retainerHash) !== 32 ||
+    !isHex(retainer) ||
+    size(retainer) !== 32
+  ) {
+    throw new Error('Invalid retainer returned by the Dispenser');
+  }
   const [cursorRead] = await readContracts(wagmiConfig, {
     allowFailure: false,
     contracts: [
       {
         ...dispenserParams,
         functionName: 'mapLastClaimedStakingEpochs',
-        args: [retainerHash as Hex],
+        args: [retainerHash],
       },
     ],
   });
@@ -201,7 +196,7 @@ export const readRetainState = async (account: Address): Promise<RetainState> =>
     cursor,
     epochCounter: counter,
     maxNumClaimingEpochs: Number(maxNumClaimingEpochs),
-    retainer: retainer as Hex,
+    retainer: retainer,
     tokenomicsDispenser: tokenomicsDispenser as Address,
   };
   if (cursor === 0 || cursor >= counter) return { ...base, epochs: [] };
@@ -240,7 +235,7 @@ export const readRetainState = async (account: Address): Promise<RetainState> =>
           callData: encodeFunctionData({
             abi: CHECKPOINT_NOMINEE_ABI,
             functionName: 'checkpointNominee',
-            args: [retainer as Hex, RETAINER_CHAIN_ID],
+            args: [retainer, RETAINER_CHAIN_ID],
           }),
         },
         ...endTimes.map((endTime) => ({
@@ -249,7 +244,7 @@ export const readRetainState = async (account: Address): Promise<RetainState> =>
           callData: encodeFunctionData({
             abi: VOTE_WEIGHTING.abi,
             functionName: 'nomineeRelativeWeight',
-            args: [retainer as Hex, RETAINER_CHAIN_ID, endTime],
+            args: [retainer, RETAINER_CHAIN_ID, endTime],
           }),
         })),
       ],
@@ -286,7 +281,7 @@ export const prepareRetain = async (account: Address) => {
 /** The `Retained` amount the Dispenser logged in `receipt`, or null if it logged none. */
 export const getRetainedAmount = (receipt: Pick<TransactionReceipt, 'logs'>): bigint | null => {
   const [event] = parseEventLogs({
-    abi: DISPENSER.abi,
+    abi: dispenserParams.abi,
     eventName: 'Retained',
     logs: receipt.logs.filter((log) => isAddressEqual(log.address, DISPENSER_ADDRESS)),
   });

@@ -9,6 +9,7 @@ import {
   type EpochEffect,
   type TargetHistory,
 } from 'common-util/functions/historical-claim-plan';
+import type { StakingClaimAvailability } from 'hooks/useStakingClaimAvailability';
 import { nomineeKey } from 'common-util/functions/nominee-key';
 import {
   type ClaimNotice,
@@ -37,6 +38,7 @@ jest.mock('store/index', () => ({
 }));
 
 jest.mock('./PendingWalletRecovery', () => ({ PendingWalletRecovery: () => null }));
+jest.mock('./UnreadableWalletRecovery', () => ({ UnreadableWalletRecovery: () => null }));
 
 const T1 = `0x${'0'.repeat(24)}${'1'.repeat(40)}` as Hex;
 const T2 = `0x${'0'.repeat(24)}${'2'.repeat(40)}` as Hex;
@@ -61,13 +63,12 @@ const planOf = (histories: TargetHistory[]) =>
 
 const mockPlan: { current: ClaimPlan | null } = { current: null };
 const mockLoadError: { current: string | null } = { current: null };
-jest.mock('common-util/functions/dispenser-availability', () => ({
-  UNVERIFIED_MESSAGE: 'Unable to verify availability',
-}));
+const AVAILABLE = { status: 'available', observed: { seq: 1, blockNumber: 100n } } as const;
+const mockAvailability: { current: StakingClaimAvailability } = { current: AVAILABLE };
 jest.mock('hooks/useStakingClaimAvailability', () => ({
   AVAILABILITY_POLL_MS: 15000,
   useStakingClaimAvailability: () => ({
-    availability: { status: 'available', observed: { seq: 1 } },
+    availability: mockAvailability.current,
     checkNow: jest.fn(),
     readCachedAvailability: jest.fn(),
   }),
@@ -108,6 +109,7 @@ const renderModal = (claimState: Partial<ClaimState> = {}) => {
       dismissPendingClaim: jest.fn(),
       claimButtonState: 'idle',
       pendingHash: undefined,
+      unreadableSnapshot: null,
       canDismissPendingClaim: false,
       ...claimState,
     };
@@ -122,6 +124,7 @@ beforeEach(() => {
   jest.clearAllMocks();
   mockPlan.current = planOf([history({ target: T1 })]);
   mockLoadError.current = null;
+  mockAvailability.current = AVAILABLE;
   jest.spyOn(console, 'error').mockImplementation(() => undefined);
 });
 afterEach(() => jest.restoreAllMocks());
@@ -155,7 +158,19 @@ describe('<ClaimStakingIncentivesModal /> plan preview', () => {
     expect(confirmPreparedClaim).not.toHaveBeenCalled();
   });
 
-  it('includes withheld credit in the returns it previews (review B3)', () => {
+  it('explains an unverified pause read and disables simulation', () => {
+    mockAvailability.current = {
+      status: 'unverified',
+      reason: 'The pause state could not be read.',
+      observed: { seq: 1 },
+    };
+    renderModal();
+    expect(screen.getByText('Unable to verify availability')).toBeInTheDocument();
+    expect(screen.getByText('The pause state could not be read.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: CLAIM_BUTTON })).toBeDisabled();
+  });
+
+  it('includes withheld credit in the returns it previews', () => {
     mockPlan.current = buildClaimPlan({
       histories: [history({ target: T1 })],
       maxNumClaimingEpochs: 1,
@@ -195,7 +210,7 @@ describe('<ClaimStakingIncentivesModal /> plan preview', () => {
   });
 });
 
-describe('<ClaimStakingIncentivesModal /> prepared claim (review B1, B3)', () => {
+describe('<ClaimStakingIncentivesModal /> prepared claim', () => {
   const summary = {
     batch: [[100], [[T1]]] as [number[], Hex[][]],
     numClaimedEpochs: 1,

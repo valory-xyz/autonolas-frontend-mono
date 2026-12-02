@@ -416,6 +416,7 @@ export const areClaimCursorsCurrent = async (
       expectedCursor: BigInt(fromEpochs[i]),
     })),
   );
+  if (targets.length === 0) return false;
   const cursors = await readContracts(wagmiConfig, {
     allowFailure: false,
     ...(blockNumber === undefined ? { blockTag: 'latest' } : { blockNumber }),
@@ -425,9 +426,7 @@ export const areClaimCursorsCurrent = async (
       args: [hash] as const,
     })),
   });
-  return (
-    targets.length > 0 && targets.every(({ expectedCursor }, i) => cursors[i] === expectedCursor)
-  );
+  return targets.every(({ expectedCursor }, i) => cursors[i] === expectedCursor);
 };
 
 export type PreparedFees = {

@@ -8,6 +8,7 @@ import {
 import {
   checkSharedWalletRequest,
   clearUnansweredWalletRequest,
+  clearUnreadableWalletRequest,
   parseWalletRequest,
   recordSharedWalletTransaction,
   sendGuardedWalletRequest,
@@ -18,8 +19,8 @@ import { installSharedWalletTestBrowser } from './shared-wallet-request.test-uti
 
 const ACCOUNT: Address = '0x00000000000000000000000000000000000000aa';
 const OTHER_ACCOUNT: Address = '0x00000000000000000000000000000000000000bb';
-const HASH: Hex = '0xabc';
-const OTHER_HASH: Hex = '0xdef';
+const HASH: Hex = `0x${'a'.repeat(64)}`;
+const OTHER_HASH: Hex = `0x${'b'.repeat(64)}`;
 
 const getTransactionReceipt = jest.fn();
 const getTransaction = jest.fn();
@@ -42,6 +43,67 @@ beforeEach(() => {
 });
 
 describe('shared wallet request', () => {
+  const storageKey = `govern.wallet-request.v1:${ACCOUNT}`;
+
+  it('refuses to send or clear when cross-tab locks are unavailable', async () => {
+    Object.defineProperty(window.navigator, 'locks', { configurable: true, value: undefined });
+    const send = jest.fn();
+    await expect(sendGuardedWalletRequest({ ...opts, send })).rejects.toThrow('across tabs');
+    await expect(clearUnansweredWalletRequest(ACCOUNT, 'unanswered')).rejects.toThrow(
+      'across tabs',
+    );
+    expect(send).not.toHaveBeenCalled();
+    expect(pending()).toBeNull();
+  });
+
+  it('does not open the wallet if the final validation returns no request', async () => {
+    const send = jest.fn();
+    await expect(
+      sendGuardedWalletRequest({ ...opts, send, validate: async () => null }),
+    ).resolves.toEqual({ kind: 'cancelled' });
+    expect(send).not.toHaveBeenCalled();
+    expect(pending()).toBeNull();
+  });
+
+  it('rejects a receipt check for a different hash without contacting the RPC', async () => {
+    await sendGuardedWalletRequest({ ...opts, send: async () => HASH });
+    await expect(checkSharedWalletRequest(ACCOUNT, OTHER_HASH, client)).rejects.toThrow(
+      'pending wallet request changed',
+    );
+    expect(getTransactionReceipt).not.toHaveBeenCalled();
+    expect(pending()?.hash).toBe(HASH);
+  });
+
+  it('blocks signing on an unreadable record and clears only the reviewed version', async () => {
+    const corrupt = '{broken JSON';
+    window.localStorage.setItem(storageKey, corrupt);
+    const send = jest.fn();
+    await expect(sendGuardedWalletRequest({ ...opts, send })).rejects.toThrow(
+      'saved wallet request could not be read',
+    );
+    expect(send).not.toHaveBeenCalled();
+    await expect(clearUnreadableWalletRequest(ACCOUNT, corrupt)).resolves.toBe(true);
+    expect(pending()).toBeNull();
+
+    await sendGuardedWalletRequest({ ...opts, send: async () => HASH });
+    await expect(clearUnreadableWalletRequest(ACCOUNT, corrupt)).resolves.toBe(false);
+    expect(pending()?.hash).toBe(HASH);
+  });
+
+  it('preserves a valid hash with damaged metadata and rejects malformed hashes', async () => {
+    const damaged = JSON.stringify({
+      id: 1,
+      hash: HASH,
+      transaction: { from: ACCOUNT, nonce: -1 },
+    });
+    window.localStorage.setItem(storageKey, damaged);
+    expect(pending()).toEqual({ id: HASH, hash: HASH });
+    await expect(clearUnreadableWalletRequest(ACCOUNT, damaged)).resolves.toBe(false);
+    expect(() => parseWalletRequest(JSON.stringify({ id: '1', hash: '0x123' }))).toThrow(
+      'saved wallet request could not be read',
+    );
+  });
+
   it('refuses another tab while the wallet is open and while its hash is pending', async () => {
     let sign!: (hash: Hex) => void;
     let opened!: () => void;
@@ -80,6 +142,33 @@ describe('shared wallet request', () => {
     });
     await settleSharedWalletRequest(ACCOUNT, { hash: HASH });
     expect(pending()?.hash).toBe(OTHER_HASH);
+  });
+
+  it('reports an unsaved broadcast while retaining the unanswered request guard', async () => {
+    const setItem = Storage.prototype.setItem;
+    const write = jest.spyOn(Storage.prototype, 'setItem').mockImplementation(function (
+      this: Storage,
+      key: string,
+      value: string,
+    ) {
+      if (value.includes(HASH)) throw new Error('Storage quota reached');
+      setItem.call(this, key, value);
+    });
+    const logError = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      await expect(
+        sendGuardedWalletRequest({ ...opts, send: async () => HASH }),
+      ).resolves.toMatchObject({ kind: 'sent', hash: HASH, hashSaved: false });
+      expect(pending()).toEqual({ id: '1' });
+      const duplicate = jest.fn();
+      await expect(sendGuardedWalletRequest({ ...opts, send: duplicate })).resolves.toEqual({
+        kind: 'busy',
+      });
+      expect(duplicate).not.toHaveBeenCalled();
+    } finally {
+      write.mockRestore();
+      logError.mockRestore();
+    }
   });
 
   it('lets another account use its wallet while the first is outstanding', async () => {

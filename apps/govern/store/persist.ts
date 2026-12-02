@@ -1,8 +1,21 @@
 import type { Address, Hex } from 'viem';
 
 import type { NomineeKey } from 'common-util/functions/nominee-key';
+import {
+  isAccountAddress,
+  isNonNegativeInteger,
+  isRecord,
+  isTransactionHash,
+  isTransactionIdentity,
+} from 'common-util/functions/transaction-record';
 
-import type { GovernPersistedState, TransactionIdentity } from './govern';
+import type {
+  GovernPersistedState,
+  PendingClaim,
+  PendingRetain,
+  RetainExpectation,
+  TransactionIdentity,
+} from './govern';
 
 /**
  * Claim and retain transactions in flight, and the cursors own claims moved, survive a reload so
@@ -21,41 +34,86 @@ const browserStorage = (): Storage | null => {
   }
 };
 
-/**
- * Normalises what was in flight at the last save. A claim still `preparing` never reached the
- * wallet, so it is dropped. A `waiting` one lost its receipt wait with the page, so it becomes
- * `unconfirmed` and is reconciled by transaction receipt. A `sending` entry with no recorded
- * hash blocks further sends until the user checks the earlier request in their wallet.
- */
+const asRecord = (value: unknown) => (isRecord(value) ? value : {});
+
+const isNomineeKey = (key: string): key is NomineeKey =>
+  /^[1-9]\d*:0x(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(key);
+
+const readCursors = (value: unknown): GovernPersistedState['ownClaimedThrough'] => {
+  const cursors: GovernPersistedState['ownClaimedThrough'] = {};
+  for (const [key, cursor] of Object.entries(asRecord(value))) {
+    if (isNomineeKey(key) && isNonNegativeInteger(cursor)) cursors[key] = cursor;
+  }
+  return cursors;
+};
+
+const readTracking = (value: Record<string, unknown>) => {
+  if (!isTransactionHash(value.hash)) return null;
+  return {
+    hash: value.hash,
+    ...(isTransactionIdentity(value.transaction) ? { transaction: value.transaction } : {}),
+    ...(typeof value.requestId === 'string' ? { requestId: value.requestId } : {}),
+  };
+};
+
+const readClaim = (value: unknown): PendingClaim | null => {
+  if (!isRecord(value) || !isNonNegativeInteger(value.run)) return null;
+  const { run, status } = value;
+  const claimedThrough = readCursors(value.claimedThrough);
+  if (status === 'sending') return { run, status, claimedThrough };
+  if (status !== 'waiting' && status !== 'unconfirmed') return null;
+  const tracked = readTracking(value);
+  return tracked && { run, status: 'unconfirmed', claimedThrough, ...tracked };
+};
+
+const isRetainExpectation = (value: unknown): value is RetainExpectation =>
+  isRecord(value) &&
+  isNonNegativeInteger(value.fromEpoch) &&
+  isNonNegativeInteger(value.toEpoch) &&
+  value.fromEpoch < value.toEpoch &&
+  typeof value.expectedReturn === 'string' &&
+  /^\d+$/.test(value.expectedReturn);
+
+const readRetain = (value: unknown): PendingRetain | null => {
+  if (!isRecord(value) || !isRetainExpectation(value.expected)) return null;
+  const { expected, status, requestId } = value;
+  if (status === 'sending') {
+    return { status, expected, ...(typeof requestId === 'string' ? { requestId } : {}) };
+  }
+  if (status !== 'waiting' && status !== 'unconfirmed') return null;
+  const tracked = readTracking(value);
+  return tracked && { status: 'unconfirmed', expected, ...tracked };
+};
+
+/** A reloaded tab reconciles sent transactions by receipt. Preparations never reached the wallet. */
 export const normalisePersisted = (raw: unknown): GovernPersistedState | null => {
-  if (!raw || typeof raw !== 'object') return null;
-  const {
-    pendingClaims = {},
-    pendingRetains = {},
-    ownClaimedThrough = {},
-  } = raw as Partial<GovernPersistedState>;
-  const claims: GovernPersistedState['pendingClaims'] = {};
-  Object.entries(pendingClaims).forEach(([account, entries]) => {
-    const kept = (entries ?? [])
-      .filter((entry) => entry.status !== 'preparing')
-      .map((entry) =>
-        entry.status === 'waiting' ? { ...entry, status: 'unconfirmed' as const } : entry,
-      );
-    if (kept.length > 0) claims[account as keyof typeof claims] = kept;
-  });
-  const retains: GovernPersistedState['pendingRetains'] = {};
-  Object.entries(pendingRetains).forEach(([account, entry]) => {
-    if (!entry || entry.status === 'preparing') return;
-    retains[account as keyof typeof retains] =
-      entry.status === 'waiting' ? { ...entry, status: 'unconfirmed' } : entry;
-  });
-  return { pendingClaims: claims, pendingRetains: retains, ownClaimedThrough };
+  if (!isRecord(raw)) return null;
+  const pendingClaims: GovernPersistedState['pendingClaims'] = {};
+  for (const [account, entries] of Object.entries(asRecord(raw.pendingClaims))) {
+    if (!isAccountAddress(account) || !Array.isArray(entries)) continue;
+    const kept = entries.map(readClaim).filter((entry): entry is PendingClaim => entry !== null);
+    if (kept.length > 0) pendingClaims[account] = kept;
+  }
+  const pendingRetains: GovernPersistedState['pendingRetains'] = {};
+  for (const [account, entry] of Object.entries(asRecord(raw.pendingRetains))) {
+    if (!isAccountAddress(account)) continue;
+    const kept = readRetain(entry);
+    if (kept) pendingRetains[account] = kept;
+  }
+  return { pendingClaims, pendingRetains, ownClaimedThrough: readCursors(raw.ownClaimedThrough) };
+};
+
+const readPersistedClaimState = (storage: Storage | null) => {
+  const text = storage?.getItem(CLAIM_STATE_STORAGE_KEY);
+  if (text == null) return null;
+  const state = normalisePersisted(JSON.parse(text));
+  if (!state) throw new Error('Invalid persisted claim state');
+  return state;
 };
 
 export const loadPersistedClaimState = (storage = browserStorage()) => {
   try {
-    const text = storage?.getItem(CLAIM_STATE_STORAGE_KEY);
-    return text ? normalisePersisted(JSON.parse(text)) : null;
+    return readPersistedClaimState(storage);
   } catch (error) {
     console.error('Could not read the persisted claim state', error);
     return null;
@@ -178,7 +236,7 @@ export const persistClaimChanges = (previous: GovernPersistedState, next: Govern
   const storage = browserStorage();
   if (!storage) return;
   const save = () => {
-    const latest = loadPersistedClaimState(storage) ?? emptyState();
+    const latest = readPersistedClaimState(storage) ?? emptyState();
     const merged = mergePersistedClaimChanges(latest, previous, next);
     if (!sameEntry(latest, merged)) savePersistedClaimState(merged, storage);
   };
@@ -189,6 +247,10 @@ export const persistClaimChanges = (previous: GovernPersistedState, next: Govern
       console.error('Could not update persisted claim state', error);
     });
   } else {
-    save();
+    try {
+      save();
+    } catch (error) {
+      console.error('Could not update persisted claim state', error);
+    }
   }
 };

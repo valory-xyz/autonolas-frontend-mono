@@ -28,7 +28,13 @@ export const PendingWalletRecovery = ({
   const check = async () => {
     if (!account || checking) return;
     const client = getPublicClient(wagmiConfig, { chainId: MAINNET_CHAIN_ID });
-    if (!client) return;
+    if (!client) {
+      setStatus({
+        message: 'A mainnet connection is required to check this transaction.',
+        error: true,
+      });
+      return;
+    }
     setChecking(true);
     setStatus(undefined);
 

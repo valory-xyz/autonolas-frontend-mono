@@ -22,14 +22,14 @@ const mockCheck = jest.fn();
 jest.mock('common-util/functions/dispenser-availability', () => ({
   isNewerObservation: jest.requireActual('common-util/functions/dispenser-availability')
     .isNewerObservation,
-  checkActionAvailability: (...args: unknown[]) => mockCheck(...args),
+  checkStakingClaimAvailability: (...args: unknown[]) => mockCheck(...args),
 }));
 
 let client = new QueryClient();
 const wrapper = ({ children }: { children: ReactNode }) => (
   <QueryClientProvider client={client}>{children}</QueryClientProvider>
 );
-const at = (seq: number, blockNumber?: bigint) => ({ observed: { seq, blockNumber } });
+const at = (seq: number, blockNumber = BigInt(seq)) => ({ observed: { seq, blockNumber } });
 
 describe('useStakingClaimAvailability', () => {
   beforeEach(() => {
@@ -44,7 +44,7 @@ describe('useStakingClaimAvailability', () => {
 
     expect(result.current.availability).toEqual({ status: 'checking' });
     await waitFor(() => expect(result.current.availability.status).toBe('available'));
-    expect(mockCheck).toHaveBeenCalledWith('claimStakingIncentives');
+    expect(mockCheck).toHaveBeenCalledWith();
   });
 
   it('does not read while disabled', () => {
@@ -69,20 +69,7 @@ describe('useStakingClaimAvailability', () => {
     jest.useRealTimers();
   });
 
-  it('recheck() returns the fresh reading', async () => {
-    mockCheck.mockResolvedValueOnce({ status: 'available', ...at(1) });
-    mockCheck.mockResolvedValue({ status: 'unverified', reason: 'read failed', ...at(2) });
-    const { result } = renderHook(() => useStakingClaimAvailability(), { wrapper });
-    await waitFor(() => expect(result.current.availability.status).toBe('available'));
-
-    let fresh: unknown;
-    await act(async () => {
-      fresh = await result.current.recheck();
-    });
-    expect(fresh).toEqual({ status: 'unverified', reason: 'read failed', ...at(2) });
-  });
-
-  describe('ordering (review A3)', () => {
+  describe('observation ordering', () => {
     const holdCheck = () => {
       let resolve: (value: unknown) => void = () => undefined;
       mockCheck.mockReturnValueOnce(

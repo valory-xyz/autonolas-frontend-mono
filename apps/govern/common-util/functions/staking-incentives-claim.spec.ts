@@ -570,7 +570,7 @@ describe('quoteChainClaims', () => {
   });
 });
 
-describe('prepared details (review B1, B3)', () => {
+describe('prepared details', () => {
   it('quotes each target epoch range, return and the chain withheld credit', async () => {
     mockChainState([{ withheld: OLAS }], [[OLAS + OLAS]]);
     mockSimulateContract.mockResolvedValue({
@@ -729,6 +729,23 @@ describe('prepareClaim', () => {
       {},
       expect.objectContaining({ blockTag: 'latest', allowFailure: false }),
     );
+  });
+
+  it('checks cursors at the requested block', async () => {
+    mockChainState([{}], [[OLAS]]);
+    const { quotes } = await prepareClaim([[GNOSIS], [[target(1)]]], ACCOUNT, 1n);
+    mockReadContracts.mockResolvedValueOnce([4n]);
+
+    await expect(areClaimCursorsCurrent(quotes, 101n)).resolves.toBe(true);
+    expect(mockReadContracts).toHaveBeenLastCalledWith(
+      {},
+      expect.objectContaining({ blockNumber: 101n, allowFailure: false }),
+    );
+  });
+
+  it('does not read cursors for an empty batch', async () => {
+    await expect(areClaimCursorsCurrent([], 101n)).resolves.toBe(false);
+    expect(mockReadContracts).not.toHaveBeenCalled();
   });
 
   it('rejects when the gas estimate reverts, so the claim gets the rebuild handling', async () => {

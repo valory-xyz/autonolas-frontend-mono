@@ -3,6 +3,7 @@ import type { Address, Hex } from 'viem';
 import type { TransactionIdentity } from 'store/govern';
 
 import { readTransactionResolution } from './pending-transaction';
+import { isRecord, isTransactionHash, isTransactionIdentity } from './transaction-record';
 
 export type SharedWalletRequest = {
   id: string;
@@ -31,11 +32,33 @@ export const subscribeWalletRequests = (listener: () => void) => {
   };
 };
 
+const corruptRequestMessage =
+  'A saved wallet request could not be read. Check your wallet before clearing it.';
+
+export class UnreadableWalletRequest extends Error {
+  constructor() {
+    super(corruptRequestMessage);
+  }
+}
+
 export const parseWalletRequest = (value: string | null): SharedWalletRequest | null => {
   if (value === null) return null;
-  const entry: SharedWalletRequest = JSON.parse(value);
-  if (!entry || typeof entry.id !== 'string') throw new Error('Invalid pending wallet request');
-  return entry;
+  let entry: unknown;
+  try {
+    entry = JSON.parse(value);
+  } catch {
+    throw new UnreadableWalletRequest();
+  }
+  if (!isRecord(entry)) throw new UnreadableWalletRequest();
+
+  const id = typeof entry.id === 'string' && entry.id.length > 0 ? entry.id : undefined;
+  if (isTransactionHash(entry.hash)) {
+    const transaction = isTransactionIdentity(entry.transaction) ? entry.transaction : undefined;
+    // Keep an identifiable transaction even if its local metadata is damaged.
+    return { id: id ?? entry.hash, hash: entry.hash, ...(transaction ? { transaction } : {}) };
+  }
+  if (id && entry.hash === undefined) return { id };
+  throw new UnreadableWalletRequest();
 };
 
 const read = (account: Address) => parseWalletRequest(window.localStorage.getItem(keyFor(account)));
@@ -78,7 +101,7 @@ export const checkSharedWalletRequest = async (
 };
 
 type GuardedSend<T> =
-  | { kind: 'sent'; hash: Hex; id: string; validated: T }
+  | { kind: 'sent'; hash: Hex; id: string; validated: T; hashSaved: boolean }
   | { kind: 'busy'; hash?: Hex }
   | { kind: 'settled-elsewhere' }
   | { kind: 'cancelled' };
@@ -134,13 +157,15 @@ export const sendGuardedWalletRequest = <T>({
       if (wasRejected(error)) save(account, null);
       throw error;
     }
+    let hashSaved = true;
     try {
       save(account, { id, hash });
     } catch (error) {
+      hashSaved = false;
       // The initial entry still prevents another request. Keep processing the known hash.
       console.error('Could not save the wallet transaction hash', error);
     }
-    return { kind: 'sent', hash, id, validated };
+    return { kind: 'sent', hash, id, validated, hashSaved };
   });
 };
 
@@ -178,12 +203,28 @@ export const settleSharedWalletRequest = async (
 };
 
 export const clearUnansweredWalletRequest = (account: Address, id: string) => {
-  if (!window.navigator.locks) return Promise.resolve(false);
+  if (!window.navigator.locks) return Promise.reject(new Error(coordinationError));
   return window.navigator.locks.request(keyFor(account), { ifAvailable: true }, (lock) => {
     if (!lock) return false;
     const current = read(account);
     if (!current || current.id !== id || current.hash) return false;
     save(account, null);
     return true;
+  });
+};
+
+/** Clear only the same unreadable record the user reviewed, while excluding active prompts. */
+export const clearUnreadableWalletRequest = (account: Address, snapshot: string) => {
+  if (!window.navigator.locks) return Promise.reject(new Error(coordinationError));
+  return window.navigator.locks.request(keyFor(account), { ifAvailable: true }, (lock) => {
+    if (!lock || window.localStorage.getItem(keyFor(account)) !== snapshot) return false;
+    try {
+      parseWalletRequest(snapshot);
+      return false;
+    } catch (error) {
+      if (!(error instanceof UnreadableWalletRequest)) throw error;
+      save(account, null);
+      return true;
+    }
   });
 };
