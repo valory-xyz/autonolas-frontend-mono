@@ -6,7 +6,13 @@ import { useAppSelector } from 'store/index';
 import { StakingContract } from 'types';
 import { useClaimableNomineesBatches } from 'hooks/useClaimableNomineeBatches';
 import { useClaimStakingIncentivesBatch } from 'hooks/useClaimStakingIncentivesBatch';
+import {
+  AVAILABILITY_POLL_MS,
+  type StakingClaimAvailability,
+  useStakingClaimAvailability,
+} from 'hooks/useStakingClaimAvailability';
 
+import { ClaimAvailabilityAlert, isClaimAvailable } from './ClaimAvailabilityAlert';
 import { StakingIncentivesModalContainer } from './styles';
 
 const { Text } = Typography;
@@ -67,27 +73,41 @@ export const ClaimStakingIncentivesModal = ({ onClose }: ClaimStakingIncentivesM
   const [claimedBatches, setClaimedBatches] = useState<number[]>([]);
   const { stakingContracts } = useAppSelector((state) => state.govern);
 
+  // Polled while the modal is open, so a pause that lands mid-flow disables the claim.
+  const { availability } = useStakingClaimAvailability({
+    pollIntervalMs: AVAILABILITY_POLL_MS,
+  });
+
   const { nomineesToClaimBatches, isLoadingClaimableBatches, clearClaimableBatches } =
     useClaimableNomineesBatches();
-  const { claimIncentivesForBatch, isPending, isEstimating } = useClaimStakingIncentivesBatch({
-    onSuccess: () => {
-      setClaimedBatches((prev) => [...prev, currentBatch]);
-      // Only move to next batch, if more batches are remaining.
-      if (currentBatch < nomineesToClaimBatches.length - 1) {
-        setTimeout(() => {
-          setCurrentBatch((prev) => prev + 1);
-        }, STEP_CHANGE_DELAY);
-      }
-      notifySuccess(`Staking incentives for batch ${currentBatch + 1} claimed successfully`);
-    },
-    onError: (error) => {
-      console.error(error);
-      notifyError(
-        `Failed to claim staking incentives for batch ${currentBatch + 1}`,
-        error instanceof Error ? error.message : undefined,
-      );
-    },
-  });
+  const { claimIncentivesForBatch, cancelPreparedClaim, isPending, isEstimating } =
+    useClaimStakingIncentivesBatch({
+      onSuccess: () => {
+        setClaimedBatches((prev) => [...prev, currentBatch]);
+        // Only move to next batch, if more batches are remaining.
+        if (currentBatch < nomineesToClaimBatches.length - 1) {
+          setTimeout(() => {
+            setCurrentBatch((prev) => prev + 1);
+          }, STEP_CHANGE_DELAY);
+        }
+        notifySuccess(`Staking incentives for batch ${currentBatch + 1} claimed successfully`);
+      },
+      onError: (error) => {
+        console.error(error);
+        notifyError(
+          `Failed to claim staking incentives for batch ${currentBatch + 1}`,
+          error instanceof Error ? error.message : undefined,
+        );
+      },
+      onUnavailable: (latest) => {
+        notifyError(
+          latest.status === 'paused'
+            ? `Batch ${currentBatch + 1} was not sent: staking incentive claims are paused`
+            : `Batch ${currentBatch + 1} was not sent: unable to verify availability`,
+          latest.reason,
+        );
+      },
+    });
 
   const nomineesForCurrentBatch = useMemo(() => {
     const [, currentBatchNomineesSubArray] = nomineesToClaimBatches?.[currentBatch] ?? [];
@@ -103,6 +123,8 @@ export const ClaimStakingIncentivesModal = ({ onClose }: ClaimStakingIncentivesM
   }, [currentBatch, nomineesToClaimBatches, stakingContracts]);
 
   const handleClose = () => {
+    // A claim still being prepared must not open the wallet after the modal is gone.
+    cancelPreparedClaim();
     /* Clear claimable batches when the modal is closed, 
     this will ensure every time the modal is opened again it has the latest content. */
     clearClaimableBatches();
@@ -124,6 +146,7 @@ export const ClaimStakingIncentivesModal = ({ onClose }: ClaimStakingIncentivesM
           nomineesForCurrentBatch={nomineesForCurrentBatch}
           isPending={isPending}
           isEstimating={isEstimating}
+          availability={availability}
           handleClaimForBatch={handleClaimForBatch}
         />
       )}
@@ -153,6 +176,7 @@ type ModalContentProps = {
   nomineesForCurrentBatch: StakingContract[];
   isPending: boolean;
   isEstimating: boolean;
+  availability: StakingClaimAvailability;
   handleClaimForBatch: () => void;
 };
 
@@ -163,6 +187,7 @@ const ModalContent = ({
   nomineesForCurrentBatch,
   isPending,
   isEstimating,
+  availability,
   handleClaimForBatch,
 }: ModalContentProps) => (
   <StakingIncentivesModalContainer>
@@ -198,9 +223,21 @@ const ModalContent = ({
         ]}
       />
 
+      {!isCurrentBatchClaimed && <ClaimAvailabilityAlert availability={availability} />}
+
       {!isCurrentBatchClaimed && (
-        <Button type="primary" size="large" loading={isPending} onClick={handleClaimForBatch}>
-          {isEstimating ? 'Estimating bridge costs...' : 'Claim Incentives'}
+        <Button
+          type="primary"
+          size="large"
+          loading={isPending}
+          disabled={!isClaimAvailable(availability)}
+          onClick={handleClaimForBatch}
+        >
+          {isEstimating
+            ? 'Estimating bridge costs...'
+            : availability.status === 'checking'
+              ? 'Checking availability...'
+              : 'Claim Incentives'}
         </Button>
       )}
     </Flex>
