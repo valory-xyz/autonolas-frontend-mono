@@ -247,7 +247,6 @@ describe('useClaimStakingIncentivesBatch', () => {
     );
   });
 
-  // Regression: a concurrent rebuild stops for review; it never reaches the wallet.
   it('stops for review after a concurrent claim, instead of sending the rebuilt step', async () => {
     mockPrepareClaim
       .mockRejectedValueOnce(new RevertError('cursor moved'))
@@ -1081,6 +1080,32 @@ describe('useClaimStakingIncentivesBatch', () => {
         // Once, by the poll: an `unconfirmed` entry that clears is not a claim settling elsewhere.
         expect(reopened.props.refetchClaimableBatches).toHaveBeenCalledTimes(1);
         expect(pendingStatuses()).toEqual([`unconfirmed ${HASH}`]);
+      });
+
+      it('tracks a restored claim by hash and refreshes without inventing cursor advances', async () => {
+        store.dispatch(
+          setPendingClaim({
+            account: ACCOUNT,
+            run: HASH,
+            pending: { status: 'unconfirmed', hash: HASH, claimedThrough: null },
+          }),
+        );
+        const { result, props } = setup();
+        await poll();
+        await act(() => result.current.prepareClaimForStep(FIRST));
+        expect(result.current.pendingHash).toBe(HASH);
+        expect(mockWriteContract).not.toHaveBeenCalled();
+
+        mockGetTransactionReceipt.mockResolvedValue({ status: 'success', transactionHash: HASH });
+        await poll();
+        expect(result.current.pendingHash).toBeUndefined();
+        expect(props.onLateReceipt).toHaveBeenCalledWith({
+          hash: HASH,
+          claimed: true,
+          savedCursorsUnavailable: true,
+        });
+        expect(props.refetchClaimableBatches).toHaveBeenCalledTimes(1);
+        expect(store.getState().govern.ownClaimedThrough).toEqual({});
       });
 
       it('releases a rehydrated hash after its confirmed nonce is consumed', async () => {

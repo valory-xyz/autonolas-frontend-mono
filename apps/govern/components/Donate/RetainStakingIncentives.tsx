@@ -7,6 +7,7 @@ import { type RetainNotice, useRetain } from 'hooks/useRetain';
 import { UNVERIFIED_MESSAGE } from 'common-util/constants/availability';
 
 import { formatOlas } from './ClaimPlanPreview';
+import { UnreadableClaimStateRecovery } from './UnreadableClaimStateRecovery';
 import { UnreadableWalletRecovery } from './UnreadableWalletRecovery';
 import { PendingWalletRecovery } from './PendingWalletRecovery';
 
@@ -30,6 +31,14 @@ export const notifyRetainNotice = (notice: RetainNotice) => {
           } (expected at least ${notice.expectedToEpoch}).`,
         );
       }
+      return;
+    case 'confirmed-without-preview':
+      notifySuccess(
+        'Retain confirmed',
+        `Transaction ${notice.hash} returned ${
+          notice.returned === null ? 'an unknown amount' : formatOlas(notice.returned)
+        }. The saved preview is unavailable. Current cursor: ${notice.cursorAfter ?? 'unknown'}.`,
+      );
       return;
     case 'unavailable':
       notifyWarning('Retain not sent', notice.reason);
@@ -120,6 +129,7 @@ export const RetainModal = ({ onClose }: { onClose: () => void }) => {
           pays nothing to the caller. It has no pause check of its own.
         </Paragraph>
 
+        <UnreadableClaimStateRecovery />
         {unreadableSnapshot != null && <UnreadableWalletRecovery snapshot={unreadableSnapshot} />}
         {pendingHash && (
           <>

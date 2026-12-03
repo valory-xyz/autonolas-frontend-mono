@@ -59,10 +59,7 @@ export const RECEIPT_TIMEOUT_MS = 20 * 60 * 1000;
 /** How often an unconfirmed claim's receipt is looked up again while the modal is open. */
 export const PENDING_RECEIPT_POLL_MS = 15 * 1000;
 
-/**
- * Source of each claim's run (see `PendingClaim`). Seeded from the clock, so a run never repeats
- * one persisted before a reload.
- */
+/** Seeds new claim IDs from the clock to keep them distinct from saved runs. */
 let lastClaimRun = 0;
 const nextClaimRun = () => {
   lastClaimRun = Math.max(lastClaimRun + 1, Date.now());
@@ -93,11 +90,7 @@ export type ClaimNotice =
 
 type PreparedRequest = Awaited<ReturnType<typeof prepareClaim>>['request'];
 
-/**
- * A simulated claim waiting for the user's confirmation. `differences` lists how it differs from
- * what the user last reviewed: the plan step at first, then the previous preparation if a
- * confirmation found it changed. Nothing is sent until the user confirms this summary.
- */
+/** Holds the simulated results and any differences that the user must review before signing. */
 export type PreparedClaim = {
   step: ClaimStep;
   summary: PreparedSummary;
@@ -111,7 +104,7 @@ type ClaimStakingIncentivesBatchProps = {
   readCachedAvailability: () => ObservedAvailability | undefined;
   onNotice: (notice: ClaimNotice) => void;
   /** A claim whose wait ended without a receipt got one later. */
-  onLateReceipt: (outcome: { hash: Hex; claimed: boolean }) => void;
+  onLateReceipt: (outcome: { hash: Hex; claimed: boolean; savedCursorsUnavailable?: true }) => void;
   /** Looking up that claim's receipt failed; the claim itself may still mine. */
   onReceiptLookupFailed: (pending: { hash: Hex }) => void;
   /** Re-reads the claim cursors and resolves to the rebuilt batches. */
@@ -152,13 +145,20 @@ export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatc
     .map(({ run, hash, transaction }) => `${run}:${hash}:${transaction?.nonce ?? ''}`)
     .join(',');
 
-  const setPending = (forAccount: Address, run: number, next: PendingClaimStatus | null) =>
-    dispatch(setPendingClaim({ account: forAccount, run, pending: next }));
+  const setPending = (
+    forAccount: Address,
+    run: PendingClaim['run'],
+    next: PendingClaimStatus | null,
+  ) => dispatch(setPendingClaim({ account: forAccount, run, pending: next }));
 
   // Recorded before the entry clears, so no refresh, in this mount or another, reads the cursors
   // the claim moved as someone else's.
-  const settleClaimed = (forAccount: Address, run: number, claimedThrough: Cursors) => {
-    dispatch(recordOwnClaims(claimedThrough));
+  const settleClaimed = (
+    forAccount: Address,
+    run: PendingClaim['run'],
+    claimedThrough: Cursors | null,
+  ) => {
+    if (claimedThrough) dispatch(recordOwnClaims(claimedThrough));
     setPending(forAccount, run, null);
   };
 
@@ -200,8 +200,8 @@ export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatc
       return;
     }
     let isActive = true;
-    const settled = new Set<number>();
-    const reportedLookupFailure = new Set<number>();
+    const settled = new Set<PendingClaim['run']>();
+    const reportedLookupFailure = new Set<PendingClaim['run']>();
     const checkReceipt = async ({
       run,
       hash,
@@ -245,7 +245,11 @@ export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatc
         setPending(account, run, null);
         console.error(`Claim transaction ${hash} reverted`);
       }
-      latestProps.current.onLateReceipt({ hash, claimed });
+      latestProps.current.onLateReceipt({
+        hash,
+        claimed,
+        ...(claimed && claimedThrough === null ? { savedCursorsUnavailable: true } : {}),
+      });
       await refreshReportingFailure();
     };
     const checkAll = () => unconfirmed.forEach(checkReceipt);
@@ -295,10 +299,7 @@ export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatc
     return true;
   };
 
-  /**
-   * After a simulation revert: refresh the plan. A concurrent change stops here for review (the
-   * rebuilt plan is shown; nothing is prepared or sent from it automatically). Returns the notice.
-   */
+  /** Refreshes the plan after a simulation revert and requires review if claims moved. */
   const noticeAfterRevert = async (error: unknown): Promise<ClaimNotice> => {
     if (!isContractRevert(error)) return toClaimError(error);
     console.error('Claim simulation reverted', error);
@@ -324,10 +325,7 @@ export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatc
     return false;
   };
 
-  /**
-   * Simulates `step` and shows what it would do (targets, epochs, incentives, returns, withheld
-   * credit, ETH value, gas) for confirmation. Never opens the wallet.
-   */
+  /** Simulates the selected claim and shows its effects for review. */
   const prepareClaimForStep = async (step: ClaimStep) => {
     if (!account) {
       onNotice({ kind: 'other', message: 'Connect a wallet to claim' });
@@ -362,11 +360,7 @@ export const useClaimStakingIncentivesBatch = (props: ClaimStakingIncentivesBatc
     if (mountedRef.current) setPhase('idle');
   };
 
-  /**
-   * Sends the claim the user confirmed. It is simulated again right before the wallet opens; if
-   * that differs from the confirmed summary in any reviewed field (or needs more ETH), nothing is
-   * sent and the new summary is shown for a renewed confirmation.
-   */
+  /** Re-simulates the confirmed claim and sends only if the result still matches. */
   const confirmPreparedClaim = async () => {
     const confirmed = preparedRef.current;
     if (!account || !confirmed) return;

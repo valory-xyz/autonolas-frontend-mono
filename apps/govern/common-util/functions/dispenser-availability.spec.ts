@@ -120,7 +120,6 @@ describe('readPauseReadings', () => {
     );
   });
 
-  // Regression: the Treasury flag must belong to the Treasury bound at the same block.
   it('reads both pause flags and the Treasury binding at one block', async () => {
     mockReadContracts.mockResolvedValue([0, '0x1111111111111111111111111111111111111111']);
     mockReadContract.mockResolvedValue(1);

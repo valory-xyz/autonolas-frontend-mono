@@ -28,7 +28,6 @@ describe('own claims', () => {
     expect(getExpectedCursors(null, { [A]: 11 })).toBeNull();
   });
 
-  // Regression: one address on two chains is two nominees with two cursors.
   it('keeps the cursors of one address on two chains apart', () => {
     expect(getExpectedCursors({ [A]: 9, [C]: 30 }, { [A]: 11 })).toEqual({ [A]: 11, [C]: 30 });
     expect(nomineeKey(100, T1)).not.toBe(nomineeKey(137, T1));

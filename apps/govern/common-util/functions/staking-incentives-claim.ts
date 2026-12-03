@@ -23,6 +23,7 @@ import {
 } from 'libs/util-functions/src';
 import { estimateGasWithBuffer } from 'libs/util-functions/src/lib/estimateGasWithBuffer';
 
+import { dispenserParams } from 'common-util/config/dispenser';
 import { MAINNET_CHAIN_ID } from 'common-util/constants/chains';
 import { DISPENSER_ADDRESS, VOTE_WEIGHTING_ADDRESS } from 'common-util/constants/addresses';
 import { wagmiConfig } from 'common-util/config/wagmi';
@@ -65,18 +66,10 @@ const DEPOSIT_PROCESSOR_ABI = parseAbi(['function getBridgingDecimals() view ret
 const CHECKPOINT_NOMINEE_ABI = parseAbi([
   'function checkpointNominee(bytes32 account, uint256 chainId)',
 ]);
-const dispenserParams = {
-  address: DISPENSER_ADDRESS,
-  abi: DISPENSER.abi,
-  chainId: MAINNET_CHAIN_ID,
-} as const;
 
 export type ChainState = { processor: Address; bridgingDecimals: bigint; withheldAmount: bigint };
 
-/**
- * A quote sub-call reverted. Multicall3 would hide the reason behind "Multicall3: call failed",
- * so the call is named with its decoded revert.
- */
+/** Preserves the name and decoded revert of a failed quote sub-call. */
 export class QuoteCallRevertedError extends Error {
   constructor(
     readonly functionName: 'checkpointNominee' | 'calculateStakingIncentives',
@@ -157,12 +150,7 @@ type TargetQuote = {
   zeroWeightEpochs: number[];
 };
 
-/**
- * Reads every target exactly as the claim will compute it: one Multicall3 `eth_call` reads each
- * cursor, checkpoints each nominee in VoteWeighting and then calls
- * `Dispenser.calculateStakingIncentives`, in the order the Dispenser does, so the checkpoints are
- * visible to the calculations.
- */
+/** Quotes targets in one multicall with the same checkpoint and cursor reads used by the claim. */
 const readTargetQuotes = async (
   [chainIds, stakingTargets]: ClaimBatch,
   states: ChainState[],
@@ -254,11 +242,7 @@ const readTargetQuotes = async (
   );
 };
 
-/**
- * A batch claim marks each zero-weight epoch refunded before the next target is calculated, so
- * only the first target (in chain, then target, order) returns it; the view quotes above count it
- * for every target. The duplicates' amounts are read and taken off, as the contract would.
- */
+/** Attributes each zero-weight refund to the first target that processes the epoch. */
 const dedupeZeroWeightReturns = async (quotes: TargetQuote[][], blockNumber?: bigint) => {
   const seen = new Set<number>();
   const duplicates: { chain: number; target: number; epoch: number }[] = [];
@@ -290,11 +274,7 @@ const dedupeZeroWeightReturns = async (quotes: TargetQuote[][], blockNumber?: bi
   return next;
 };
 
-/**
- * Quotes each chain of a batch. The Dispenser reverts with `WrongAmount(value, 0)` for a chain
- * that sends no message, so only Orbit chains with a positive incentive attach value: the message
- * cost always, and the token cost only when fresh OLAS is bridged.
- */
+/** Computes the effects and required bridge value for each chain in a claim batch. */
 export const quoteChainClaims = async (
   batch: ClaimBatch,
   account: Address,
@@ -359,10 +339,7 @@ export const quoteChainClaims = async (
   );
 };
 
-/**
- * Quotes the batch and simulates the wallet request against the same mainnet block. The
- * signing flow rechecks live cursors after preparation because the contract uses them at execution.
- */
+/** Quotes the batch and simulates its wallet request at the same mainnet block. */
 export const prepareClaim = async (
   batch: ClaimBatch,
   account: Address,

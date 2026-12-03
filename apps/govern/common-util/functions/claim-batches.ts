@@ -7,11 +7,7 @@ import type { ClaimBatch } from './staking-incentives-claim';
 /** Classifies refreshed cursors against the last-read and locally confirmed cursors. */
 export type CursorChange = 'none' | 'own-claims' | 'concurrent';
 
-/**
- * One claim transaction as the user reviewed it: the batch, the epochs it processes per target,
- * and its economic effects. The prepared transaction is compared with this before the wallet
- * opens (see `diffClaim`).
- */
+/** The targets, epochs and economic effects of a claim transaction before it is prepared. */
 export type ClaimStep = {
   batch: ClaimBatch;
   numClaimedEpochs: number;
@@ -32,10 +28,7 @@ export type ClaimableBatchesRefresh<Step extends ClaimStep = ClaimStep> = {
 /** A claim cursor per nominee (chain and address); a nominee that was not read has none. */
 export type Cursors = Partial<Record<NomineeKey, number>>;
 
-/**
- * Cursors moved on by this user's own confirmed claims. A read can lag those claims, and a list
- * built from it alone would offer an epoch they already took.
- */
+/** Applies locally confirmed cursor advances to a read that may lag the chain. */
 export function getExpectedCursors(
   built: Record<NomineeKey, number>,
   ownClaimedThrough: Cursors,
@@ -73,10 +66,7 @@ export const getCursorChange = (
   return keys.some((key) => fresh[key] !== built[key]) ? 'own-claims' : 'none';
 };
 
-/**
- * A refresh whose cursors did not move still changes the shown list when own claims recorded
- * since it was built apply to it: `shown` and `refreshed` are the cursors each list is built from.
- */
+/** Compares effective cursors after applying any newly confirmed claims. */
 export const getRefreshChange = (
   cursorChange: CursorChange,
   shown: Cursors | null,
@@ -164,12 +154,7 @@ type Comparable = Pick<
 const withheldOf = (c: Comparable, chainId: number) =>
   c.withheldReturns.find((w) => w.chainId === chainId)?.amount ?? BigInt(0);
 
-/**
- * Everything that makes `prepared` a different claim from `reviewed`: the targets (and their
- * order), the epochs each one processes, its incentive and return, the withheld credit used per
- * chain, and, when both carry one, a higher ETH value. Any difference needs a new confirmation.
- * A lower ETH value is not a difference: the user pays less for the same claim.
- */
+/** Finds changes that require reconfirmation, including increased ETH value. */
 export const diffClaim = (reviewed: Comparable, prepared: Comparable): ClaimDifference[] => {
   const keysOf = (c: Comparable) => c.entries.map((e) => nomineeKey(e.chainId, e.target));
   const before = keysOf(reviewed);

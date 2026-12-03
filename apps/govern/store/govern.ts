@@ -14,26 +14,22 @@ export type PendingClaimStatus =
   | { status: 'preparing' }
   | { status: 'sending'; claimedThrough: Cursors }
   | ({ status: 'waiting'; claimedThrough: Cursors } & TrackedTransaction)
-  | ({ status: 'unconfirmed'; claimedThrough: Cursors } & TrackedTransaction);
+  | ({ status: 'unconfirmed'; claimedThrough: Cursors | null } & TrackedTransaction);
 
-/**
- * A claim in flight, so a reopened modal cannot send another while one may still mine. `run`
- * identifies the claim that owns the entry.
- */
-export type PendingClaim = { run: number } & PendingClaimStatus;
+/** Tracks a claim until its transaction settles. The run identifies its entry. */
+export type PendingClaim =
+  | ({ run: number } & PendingClaimStatus)
+  | ({ run: Hex } & Extract<PendingClaimStatus, { status: 'unconfirmed' }>);
 
 /** What a sent `retain()` was confirmed for, to reconcile its receipt (amount as a decimal string). */
 export type RetainExpectation = { fromEpoch: number; toEpoch: number; expectedReturn: string };
 
-/**
- * A `retain()` in flight, kept across modal mounts and page reloads (see `store/persist.ts`) so
- * nothing sends another until it is reconciled.
- */
+/** Tracks a retain from preparation through settlement, including after reload. */
 export type PendingRetain =
   | { status: 'preparing' }
   | { status: 'sending'; expected: RetainExpectation; requestId?: string }
   | ({ status: 'waiting'; expected: RetainExpectation } & TrackedTransaction)
-  | ({ status: 'unconfirmed'; expected: RetainExpectation } & TrackedTransaction);
+  | ({ status: 'unconfirmed'; expected: RetainExpectation | null } & TrackedTransaction);
 
 export interface GovernState {
   isStakingContractsLoading: boolean;
@@ -102,21 +98,29 @@ export const governSlice = createSlice({
       state,
       action: PayloadAction<{
         account: Address;
-        run: number;
+        run: PendingClaim['run'];
         pending: PendingClaimStatus | null;
       }>,
     ) => {
       const { account, run, pending } = action.payload;
       const entries = state.pendingClaims[account] ?? [];
       const index = entries.findIndex((entry) => entry.run === run);
-      if (pending && index === -1) entries.push({ ...pending, run });
-      else if (pending) {
+      if (pending) {
         const previous = entries[index];
-        const tracked =
-          'hash' in pending && 'hash' in previous && pending.hash === previous.hash
+        const transaction =
+          'hash' in pending && previous && 'hash' in previous && pending.hash === previous.hash
             ? previous.transaction
             : undefined;
-        entries[index] = { ...(tracked ? { transaction: tracked } : {}), ...pending, run };
+        const entry = { ...(transaction ? { transaction } : {}), ...pending };
+        const tracked =
+          typeof run === 'number'
+            ? { ...entry, run }
+            : entry.status === 'unconfirmed'
+              ? { ...entry, run }
+              : null;
+        if (!tracked) return;
+        if (index === -1) entries.push(tracked);
+        else entries[index] = tracked;
       } else if (index !== -1) entries.splice(index, 1);
       if (entries.length > 0) state.pendingClaims[account] = entries;
       else delete state.pendingClaims[account];

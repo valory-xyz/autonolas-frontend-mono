@@ -10,6 +10,8 @@ import {
   mergePersistedClaimChanges,
   normalisePersisted,
   persistClaimChanges,
+  resetUnreadableClaimState,
+  unreadableClaimStateSnapshot,
   savePersistedClaimState,
 } from './persist';
 
@@ -123,6 +125,96 @@ describe('persisted claim state', () => {
       },
       ownClaimedThrough: { [KEY]: 40 },
     });
+  });
+
+  it('keeps damaged claim and retain hashes across an unrelated save and reload', async () => {
+    installSharedWalletTestBrowser();
+    const tx = { from: ACCOUNT, nonce: 3 };
+    window.localStorage.setItem(
+      CLAIM_STATE_STORAGE_KEY,
+      JSON.stringify({
+        pendingClaims: {
+          [ACCOUNT]: [
+            { run: 'damaged', status: 'waiting', hash: CLAIM_HASH, transaction: tx },
+            { status: 'damaged', hash: RETAIN_HASH, claimedThrough: { [KEY]: 'damaged' } },
+          ],
+        },
+        pendingRetains: { [ACCOUNT]: { status: 'damaged', hash: RETAIN_HASH, expected: null } },
+      }),
+    );
+    const previous = loadPersistedClaimState()!;
+    const expectedClaims = [
+      {
+        run: CLAIM_HASH,
+        status: 'unconfirmed',
+        hash: CLAIM_HASH,
+        transaction: tx,
+        claimedThrough: null,
+      },
+      { run: RETAIN_HASH, status: 'unconfirmed', hash: RETAIN_HASH, claimedThrough: null },
+    ];
+    const expectedRetain = { status: 'unconfirmed', hash: RETAIN_HASH, expected: null };
+    expect(previous.pendingClaims[ACCOUNT]).toEqual(expectedClaims);
+    expect(previous.pendingRetains[ACCOUNT]).toEqual(expectedRetain);
+
+    persistClaimChanges(previous, { ...previous, ownClaimedThrough: { [KEY]: 41 } });
+    await window.navigator.locks.request(CLAIM_STATE_STORAGE_KEY, () => undefined);
+    expect(loadPersistedClaimState()).toEqual({
+      pendingClaims: { [ACCOUNT]: expectedClaims },
+      pendingRetains: { [ACCOUNT]: expectedRetain },
+      ownClaimedThrough: { [KEY]: 41 },
+    });
+
+    const current = loadPersistedClaimState()!;
+    persistClaimChanges(current, {
+      ...current,
+      pendingClaims: { [ACCOUNT]: current.pendingClaims[ACCOUNT]!.slice(1) },
+      pendingRetains: {},
+    });
+    await window.navigator.locks.request(CLAIM_STATE_STORAGE_KEY, () => undefined);
+    expect(loadPersistedClaimState()?.pendingClaims[ACCOUNT]).toEqual(expectedClaims.slice(1));
+    expect(loadPersistedClaimState()?.pendingRetains[ACCOUNT]).toBeUndefined();
+  });
+
+  it('keeps distinct hashes when damaged run metadata collides with another record', () => {
+    const saved = normalisePersisted({
+      pendingClaims: {
+        [ACCOUNT]: [
+          { run: 5, status: 'waiting', hash: CLAIM_HASH, claimedThrough: { [KEY]: 41 } },
+          { run: 5, status: 'waiting', hash: RETAIN_HASH, claimedThrough: { [KEY]: 42 } },
+        ],
+      },
+    });
+    expect(saved?.pendingClaims[ACCOUNT]).toEqual([
+      { run: 5, status: 'unconfirmed', hash: CLAIM_HASH, claimedThrough: { [KEY]: 41 } },
+      { run: RETAIN_HASH, status: 'unconfirmed', hash: RETAIN_HASH, claimedThrough: { [KEY]: 42 } },
+    ]);
+    expect(normalisePersisted(saved)).toEqual(saved);
+  });
+
+  it('backs up only the reviewed unreadable snapshot and preserves tracked activity from this tab', async () => {
+    installSharedWalletTestBrowser();
+    const snapshot = '{broken JSON';
+    window.localStorage.setItem(CLAIM_STATE_STORAGE_KEY, snapshot);
+    const current: GovernPersistedState = {
+      pendingClaims: {
+        [ACCOUNT]: [{ run: 9, status: 'waiting', hash: CLAIM_HASH, claimedThrough: { [KEY]: 41 } }],
+      },
+      pendingRetains: {},
+      ownClaimedThrough: {},
+    };
+    expect(unreadableClaimStateSnapshot()).toBe(snapshot);
+    await expect(resetUnreadableClaimState('[previous snapshot]', () => current)).resolves.toBe(
+      false,
+    );
+    expect(window.localStorage.length).toBe(1);
+
+    await expect(resetUnreadableClaimState(snapshot, () => current)).resolves.toBe(true);
+    expect(unreadableClaimStateSnapshot()).toBeNull();
+    expect(window.localStorage.getItem(`${CLAIM_STATE_STORAGE_KEY}.backup.1`)).toBe(snapshot);
+    expect(loadPersistedClaimState()?.pendingClaims[ACCOUNT]).toEqual([
+      { run: 9, status: 'unconfirmed', hash: CLAIM_HASH, claimedThrough: { [KEY]: 41 } },
+    ]);
   });
 
   it('does not overwrite unreadable storage after a dispatch', async () => {

@@ -18,6 +18,7 @@ import { DISPENSER, TOKENOMICS, VOTE_WEIGHTING } from 'libs/util-contracts/src/l
 import { getErrorMessage } from 'libs/util-functions/src';
 
 import { DISPENSER_ADDRESS, VOTE_WEIGHTING_ADDRESS } from 'common-util/constants/addresses';
+import { dispenserParams } from 'common-util/config/dispenser';
 import { MAINNET_CHAIN_ID } from 'common-util/constants/chains';
 import { wagmiConfig } from 'common-util/config/wagmi';
 import { getNomineeHash } from 'common-util/functions/nominee-hash';
@@ -25,18 +26,11 @@ import { getNomineeHash } from 'common-util/functions/nominee-hash';
 import type { EpochEffect, TargetHistory } from './historical-claim-plan';
 import { readChainStates } from './staking-incentives-claim';
 
-/**
- * Epochs quoted per `eth_call`. A chunk of n epochs costs about n²/2 epoch iterations, so a long
- * history is quoted chunk by chunk (see `quoteTarget`), never cut short.
- */
+/** Limits each historical quote because work increases quadratically with chunk size. */
 export const QUOTE_CHUNK_EPOCHS = 16;
 /** Targets quoted at once, to stay within public RPC rate limits. */
 const QUOTE_CONCURRENCY = 4;
-/**
- * Storage slot of `mapLastClaimedStakingEpochs` in the DispenserProxy's storage (verified source:
- * after maxNumClaimingEpochs, maxNumStakingTargets, owner/_locked/paused, treasury, voteWeighting).
- * Checked live with an `eth_call` override; every quote also re-reads the cursor to confirm it.
- */
+/** DispenserProxy slot for mapLastClaimedStakingEpochs, verified against source and on-chain reads. */
 export const CURSOR_MAPPING_SLOT = BigInt(5);
 
 export const cursorSlotOf = (nomineeHash: Hex) =>
@@ -51,11 +45,6 @@ const MULTICALL3_ADDRESS = mainnet.contracts.multicall3.address;
 const CHECKPOINT_NOMINEE_ABI = parseAbi([
   'function checkpointNominee(bytes32 account, uint256 chainId)',
 ]);
-const dispenserParams = {
-  address: DISPENSER_ADDRESS,
-  abi: DISPENSER.abi,
-  chainId: MAINNET_CHAIN_ID,
-} as const;
 const voteWeightingParams = {
   address: VOTE_WEIGHTING_ADDRESS,
   abi: VOTE_WEIGHTING.abi,
@@ -103,11 +92,7 @@ export type ClaimCandidate = {
 
 type NomineeStruct = { account: Hex; chainId: bigint };
 
-/**
- * Every nominee the Dispenser could still pay: current and removed VoteWeighting nominees, minus
- * the retainer (claims revert with `WrongAccount` for it; `retain()` handles it) and the zero
- * placeholder at index 0. Cursors and removal epochs are read in the same call.
- */
+/** Reads current and removed nominees and their bounds, excluding the placeholder and retainer. */
 export const readClaimCandidates = async (): Promise<ClaimCandidate[]> => {
   const [current, removed, retainer] = await readContracts(wagmiConfig, {
     allowFailure: false,
@@ -200,13 +185,7 @@ class QuoteChunkError extends Error {
   }
 }
 
-/**
- * Quotes `length` epochs from `start` with the Dispenser's own historical calculation, in one
- * simulated Multicall3 call: read the cursor, checkpoint the nominee, then call
- * `calculateStakingIncentives(n, ...)` for n = 1..length. `calculateStakingIncentives` always
- * starts at the stored cursor, so a chunk after the first overrides that storage slot to `start`;
- * the cursor read inside the same call proves the override applied.
- */
+/** Quotes cumulative epoch effects in one multicall and checks that any cursor override took effect. */
 const quoteChunk = async (
   candidate: ClaimCandidate,
   nomineeHash: Hex,
@@ -303,11 +282,7 @@ const quoteChunk = async (
   return effects;
 };
 
-/**
- * Quotes a target's whole claimable range, `[cursor, bound)`, chunk by chunk. Each epoch is
- * weighted by the votes at that epoch's end, so current weight plays no part. A chunk that cannot
- * be quoted stops the quote there, with the reason; the target is then unverified.
- */
+/** Quotes the whole claimable range in chunks and marks the result unverified on an incomplete read. */
 const quoteTarget = async (
   candidate: ClaimCandidate,
   bound: number,
@@ -342,10 +317,7 @@ const quoteTarget = async (
   return history;
 };
 
-/**
- * Historical quotes for every claimable candidate. A chain whose deposit processor cannot be
- * read, or a target whose quote fails, is returned as an unverified history, never dropped.
- */
+/** Quotes each candidate and keeps failed reads visible as unverified histories. */
 export const readTargetHistories = async (
   candidates: ClaimCandidate[],
   epochCounter: number,

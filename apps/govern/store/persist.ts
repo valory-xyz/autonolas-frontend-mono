@@ -17,11 +17,7 @@ import type {
   TransactionIdentity,
 } from './govern';
 
-/**
- * Claim and retain transactions in flight, and the cursors own claims moved, survive a reload so
- * no reloaded page can send a duplicate before the earlier transaction is reconciled. Only these
- * three fields are kept; nothing else of the store is persisted.
- */
+/** Stores pending transactions and confirmed cursor changes across reloads. */
 export const CLAIM_STATE_STORAGE_KEY = 'govern.claimState.v1';
 
 type Storage = Pick<globalThis.Storage, 'getItem' | 'setItem'>;
@@ -57,13 +53,27 @@ const readTracking = (value: Record<string, unknown>) => {
 };
 
 const readClaim = (value: unknown): PendingClaim | null => {
-  if (!isRecord(value) || !isNonNegativeInteger(value.run)) return null;
+  if (!isRecord(value)) return null;
   const { run, status } = value;
-  const claimedThrough = readCursors(value.claimedThrough);
-  if (status === 'sending') return { run, status, claimedThrough };
-  if (status !== 'waiting' && status !== 'unconfirmed') return null;
   const tracked = readTracking(value);
-  return tracked && { run, status: 'unconfirmed', claimedThrough, ...tracked };
+  if (tracked) {
+    const claimedThrough = isRecord(value.claimedThrough)
+      ? readCursors(value.claimedThrough)
+      : null;
+    const completeCursors =
+      claimedThrough &&
+      Object.keys(claimedThrough).length === Object.keys(asRecord(value.claimedThrough)).length;
+    return {
+      run: isNonNegativeInteger(run) ? run : tracked.hash,
+      status: 'unconfirmed',
+      claimedThrough: completeCursors ? claimedThrough : null,
+      ...tracked,
+    };
+  }
+  if (status === 'sending' && isNonNegativeInteger(run)) {
+    return { run, status, claimedThrough: readCursors(value.claimedThrough) };
+  }
+  return null;
 };
 
 const isRetainExpectation = (value: unknown): value is RetainExpectation =>
@@ -75,14 +85,38 @@ const isRetainExpectation = (value: unknown): value is RetainExpectation =>
   /^\d+$/.test(value.expectedReturn);
 
 const readRetain = (value: unknown): PendingRetain | null => {
-  if (!isRecord(value) || !isRetainExpectation(value.expected)) return null;
+  if (!isRecord(value)) return null;
   const { expected, status, requestId } = value;
-  if (status === 'sending') {
+  const tracked = readTracking(value);
+  if (tracked) {
+    return {
+      status: 'unconfirmed',
+      expected: isRetainExpectation(expected) ? expected : null,
+      ...tracked,
+    };
+  }
+  if (status === 'sending' && isRetainExpectation(expected)) {
     return { status, expected, ...(typeof requestId === 'string' ? { requestId } : {}) };
   }
-  if (status !== 'waiting' && status !== 'unconfirmed') return null;
-  const tracked = readTracking(value);
-  return tracked && { status: 'unconfirmed', expected, ...tracked };
+  return null;
+};
+
+const readClaims = (entries: unknown[]): PendingClaim[] => {
+  const claims = new Map<PendingClaim['run'], PendingClaim>();
+  const hashes = new Set<Hex>();
+  for (const raw of entries) {
+    const claim = readClaim(raw);
+    if (!claim) continue;
+    if (claim.status === 'unconfirmed') {
+      if (hashes.has(claim.hash)) continue;
+      hashes.add(claim.hash);
+      const run = claims.has(claim.run) ? claim.hash : claim.run;
+      claims.set(run, { ...claim, run });
+    } else if (!claims.has(claim.run)) {
+      claims.set(claim.run, claim);
+    }
+  }
+  return [...claims.values()];
 };
 
 /** A reloaded tab reconciles sent transactions by receipt. Preparations never reached the wallet. */
@@ -91,7 +125,7 @@ export const normalisePersisted = (raw: unknown): GovernPersistedState | null =>
   const pendingClaims: GovernPersistedState['pendingClaims'] = {};
   for (const [account, entries] of Object.entries(asRecord(raw.pendingClaims))) {
     if (!isAccountAddress(account) || !Array.isArray(entries)) continue;
-    const kept = entries.map(readClaim).filter((entry): entry is PendingClaim => entry !== null);
+    const kept = readClaims(entries);
     if (kept.length > 0) pendingClaims[account] = kept;
   }
   const pendingRetains: GovernPersistedState['pendingRetains'] = {};
@@ -103,12 +137,60 @@ export const normalisePersisted = (raw: unknown): GovernPersistedState | null =>
   return { pendingClaims, pendingRetains, ownClaimedThrough: readCursors(raw.ownClaimedThrough) };
 };
 
-const readPersistedClaimState = (storage: Storage | null) => {
-  const text = storage?.getItem(CLAIM_STATE_STORAGE_KEY);
-  if (text == null) return null;
+const parseClaimState = (text: string) => {
   const state = normalisePersisted(JSON.parse(text));
   if (!state) throw new Error('Invalid persisted claim state');
   return state;
+};
+
+const readPersistedClaimState = (storage: Storage | null) => {
+  const text = storage?.getItem(CLAIM_STATE_STORAGE_KEY);
+  return text == null ? null : parseClaimState(text);
+};
+
+const claimStateResetEvent = 'govern-claim-state-reset';
+
+export const unreadableClaimStateSnapshot = () => {
+  const text = browserStorage()?.getItem(CLAIM_STATE_STORAGE_KEY);
+  if (text == null) return null;
+  try {
+    parseClaimState(text);
+    return null;
+  } catch {
+    return text;
+  }
+};
+
+export const subscribeToClaimStateRecovery = (listener: () => void) => {
+  const onStorage = (event: StorageEvent) => {
+    if (event.key === CLAIM_STATE_STORAGE_KEY || event.key === null) listener();
+  };
+  window.addEventListener('storage', onStorage);
+  window.addEventListener(claimStateResetEvent, listener);
+  return () => {
+    window.removeEventListener('storage', onStorage);
+    window.removeEventListener(claimStateResetEvent, listener);
+  };
+};
+
+export const resetUnreadableClaimState = (
+  snapshot: string,
+  currentState: () => GovernPersistedState,
+) => {
+  const storage = browserStorage();
+  if (!storage || !window.navigator.locks) {
+    throw new Error('This browser cannot safely reset saved claim activity.');
+  }
+
+  return window.navigator.locks.request(CLAIM_STATE_STORAGE_KEY, () => {
+    if (unreadableClaimStateSnapshot() !== snapshot) return false;
+    const state = normalisePersisted(currentState());
+    const backupKey = `${CLAIM_STATE_STORAGE_KEY}.backup.${window.crypto.randomUUID()}`;
+    storage.setItem(backupKey, snapshot);
+    storage.setItem(CLAIM_STATE_STORAGE_KEY, JSON.stringify(state));
+    window.dispatchEvent(new Event(claimStateResetEvent));
+    return true;
+  });
 };
 
 export const loadPersistedClaimState = (storage = browserStorage()) => {

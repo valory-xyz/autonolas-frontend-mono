@@ -276,7 +276,6 @@ describe('readTargetHistories', () => {
     expect(mockSimulateContract).not.toHaveBeenCalled();
   });
 
-  // Regression: the whole eligible history is quoted, chunk by chunk.
   it('quotes a long history in full, overriding the cursor for each later chunk', async () => {
     const range = 2 * QUOTE_CHUNK_EPOCHS + 5;
     const perEpoch = Array.from(

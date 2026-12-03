@@ -181,7 +181,6 @@ describe('useRetain flow', () => {
     expect(pending()).toBeUndefined();
   });
 
-  // Regression: the receipt is reconciled, not just reported.
   it('flags a receipt whose Retained amount differs from the confirmed preview', async () => {
     const { result, onNotice } = await setup();
     mockGetRetainedAmount.mockReturnValue(BigInt(1));
@@ -250,7 +249,6 @@ describe('useRetain flow', () => {
     expect(result.current.revision).toEqual({ before, after });
   });
 
-  // Regression: a changed expected return alone also stops dispatch.
   it('does not open the wallet when only the expected return changed', async () => {
     const { result, onNotice } = await setup();
     mockReadRetainState.mockResolvedValue(state({ epochs: [epoch(51, E / BigInt(2)), epoch(52)] }));
@@ -448,6 +446,38 @@ describe('useRetain across reloads', () => {
     expect(pending()).toMatchObject({ status: 'unconfirmed', hash: HASH });
     await act(() => result.current.retain());
     expect(mockWriteContract).not.toHaveBeenCalled();
+  });
+
+  it('reconciles a restored retain from the receipt when its saved preview is unknown', async () => {
+    store.dispatch(
+      setPendingRetain({
+        account: ACCOUNT,
+        pending: { status: 'unconfirmed', hash: HASH, expected: null },
+      }),
+    );
+    const { result, onNotice } = await setup();
+    await act(() => result.current.retain());
+    expect(mockWriteContract).not.toHaveBeenCalled();
+    expect(result.current.pendingHash).toBe(HASH);
+
+    mockReadRetainState.mockResolvedValue(state({ cursor: 52, epochs: [epoch(52)] }));
+    mockGetReceipt.mockResolvedValueOnce({ status: 'success', logs: [], transactionHash: HASH });
+    await act(async () => {
+      // Trigger a fresh receipt poll without waiting for its interval.
+      store.dispatch(
+        setPendingRetain({
+          account: ACCOUNT,
+          pending: { status: 'unconfirmed', hash: HASH, expected: null, requestId: 'refreshed' },
+        }),
+      );
+    });
+    await waitFor(() => expect(result.current.pendingHash).toBeUndefined());
+    expect(onNotice).toHaveBeenCalledWith({
+      kind: 'confirmed-without-preview',
+      hash: HASH,
+      returned: BigInt(25) * E,
+      cursorAfter: 52,
+    });
   });
 
   it('releases a restored hash after its sender nonce is safely consumed', async () => {

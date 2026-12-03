@@ -1,6 +1,7 @@
 import type { Address, Hex } from 'viem';
 
 import type { TransactionIdentity } from 'store/govern';
+import { unreadableClaimStateSnapshot } from 'store/persist';
 
 import { readTransactionResolution } from './pending-transaction';
 import { isRecord, isTransactionHash, isTransactionIdentity } from './transaction-record';
@@ -115,10 +116,7 @@ type SendOptions<T> = {
   wasRejected: (error: unknown) => boolean;
 };
 
-/**
- * The browser lock protects admission and covers an unanswered wallet prompt. Once the prompt
- * returns, the durable entry keeps other tabs blocked until the transaction can be reconciled.
- */
+/** Uses a browser lock for the wallet prompt and a saved record for receipt reconciliation. */
 export const sendGuardedWalletRequest = <T>({
   account,
   client,
@@ -146,6 +144,9 @@ export const sendGuardedWalletRequest = <T>({
 
     const validated = canSend() ? await validate() : null;
     if (validated === null || !canSend()) return { kind: 'cancelled' };
+    if (unreadableClaimStateSnapshot() !== null) {
+      throw new Error('Saved claim activity is unreadable. Check your wallet before resetting it.');
+    }
     const id = window.crypto.randomUUID();
     save(account, { id });
     let hash: Hex;

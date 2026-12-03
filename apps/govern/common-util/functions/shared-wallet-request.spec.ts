@@ -5,6 +5,8 @@ import {
   TransactionReceiptNotFoundError,
 } from 'viem';
 
+import { CLAIM_STATE_STORAGE_KEY } from 'store/persist';
+
 import {
   checkSharedWalletRequest,
   clearUnansweredWalletRequest,
@@ -61,6 +63,22 @@ describe('shared wallet request', () => {
     await expect(
       sendGuardedWalletRequest({ ...opts, send, validate: async () => null }),
     ).resolves.toEqual({ kind: 'cancelled' });
+    expect(send).not.toHaveBeenCalled();
+    expect(pending()).toBeNull();
+  });
+
+  it('withholds the wallet when saved claim activity becomes unreadable during validation', async () => {
+    const send = jest.fn();
+    await expect(
+      sendGuardedWalletRequest({
+        ...opts,
+        send,
+        validate: async () => {
+          window.localStorage.setItem(CLAIM_STATE_STORAGE_KEY, '{broken JSON');
+          return true;
+        },
+      }),
+    ).rejects.toThrow('Saved claim activity is unreadable');
     expect(send).not.toHaveBeenCalled();
     expect(pending()).toBeNull();
   });

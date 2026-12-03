@@ -19,6 +19,7 @@ import type { StakingContract } from 'types';
 
 import { ClaimAvailabilityAlert, isClaimAvailable } from './ClaimAvailabilityAlert';
 import { NextStep, PlanSummary, PreparedClaimPanel, TargetsTable } from './ClaimPlanPreview';
+import { UnreadableClaimStateRecovery } from './UnreadableClaimStateRecovery';
 import { UnreadableWalletRecovery } from './UnreadableWalletRecovery';
 import { PendingWalletRecovery } from './PendingWalletRecovery';
 import { StakingIncentivesModalContainer } from './styles';
@@ -161,9 +162,17 @@ export const ClaimStakingIncentivesModal = ({ onClose }: ClaimStakingIncentivesM
         `Could not check claim transaction ${hash}`,
         'It may still be pending. Check your wallet or a block explorer.',
       ),
-    onLateReceipt: ({ hash, claimed }) => {
+    onLateReceipt: ({ hash, claimed, savedCursorsUnavailable }) => {
       if (claimed) {
-        notifySuccess(`Claim transaction ${hash} was confirmed.`);
+        const message = `Claim transaction ${hash} was confirmed.`;
+        if (savedCursorsUnavailable) {
+          notifySuccess(
+            message,
+            'Saved cursor advances are unavailable. Claim availability is being refreshed.',
+          );
+        } else {
+          notifySuccess(message);
+        }
       } else {
         notifyError(`Claim transaction ${hash} failed on-chain`, FAILED_ON_CHAIN_HINT);
       }
@@ -185,6 +194,7 @@ export const ClaimStakingIncentivesModal = ({ onClose }: ClaimStakingIncentivesM
   return (
     <Modal {...modalProps} onCancel={handleClose}>
       <ClaimAvailabilityAlert availability={availability} />
+      <UnreadableClaimStateRecovery />
       {unreadableSnapshot != null && <UnreadableWalletRecovery snapshot={unreadableSnapshot} />}
       {(pendingHash || canDismissPendingClaim) && (
         <Space direction="vertical" size={4}>

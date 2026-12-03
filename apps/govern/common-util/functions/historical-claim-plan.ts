@@ -2,8 +2,6 @@ import type { Hex } from 'viem';
 
 import type { ClaimBatch } from './staking-incentives-claim';
 
-/** Builds a claim plan in cursor order, assigning shared refunds to their first transaction. */
-
 export type EpochEffect = {
   epoch: number;
   incentive: bigint;
@@ -141,10 +139,7 @@ type Scheduled = {
 const needIn = (draft: Draft, round: number, window: number) =>
   Math.min(window, draft.lastIndex + 1 - round * window);
 
-/**
- * Orders active targets into transactions for each round: grouped by the window they need
- * (largest first), then chains ascending and targets ascending, at most `perChain` per chain.
- */
+/** Groups each round by descending window size, then ascending chains and targets. */
 const scheduleSteps = (drafts: Draft[], window: number, perChain: number): Scheduled[] => {
   const maxSteps = Math.max(0, ...drafts.map((d) => d.stepCount));
   const scheduled: Scheduled[] = [];
@@ -203,10 +198,7 @@ const draftsFor = (histories: TargetHistory[], owners: Map<number, string>, wind
     };
   });
 
-/**
- * Assigns each pending zero-weight refund to the first planned window that processes it. A target
- * whose plan shrinks can hand an epoch to the next one, so this repeats until stable.
- */
+/** Assigns each zero-weight refund to the first window that processes it, repeating until stable. */
 const assignZeroWeightOwners = (histories: TargetHistory[], window: number, perChain: number) => {
   let owners = new Map<number, string>();
   for (let iteration = 0; iteration < MAX_REFUND_ITERATIONS; iteration++) {
@@ -252,6 +244,7 @@ const unverifiedReasonOf = (history: TargetHistory) => {
   );
 };
 
+/** Builds a claim plan in cursor order, assigning shared refunds to their first transaction. */
 export const buildClaimPlan = ({
   histories,
   maxNumClaimingEpochs,

@@ -41,10 +41,7 @@ export const RETAIN_RECEIPT_POLL_MS = 15 * 1000;
 /** How often an open retain view re-reads the state, so a concurrent retain is shown. */
 export const RETAIN_STATE_POLL_MS = 30 * 1000;
 
-/**
- * A sent retain reconciled against what was confirmed: the `Retained` amount the receipt logged
- * and the cursor re-read afterwards. `matches` is false when either differs.
- */
+/** Compares the receipt and refreshed cursor with the confirmed retain preview. */
 export type RetainReconciliation = {
   hash: Hex;
   returned: bigint | null;
@@ -65,6 +62,12 @@ export type RetainNotice =
   | { kind: 'still-pending'; hash: Hex }
   | { kind: 'reverted'; hash: Hex }
   | ({ kind: 'confirmed' } & RetainReconciliation)
+  | {
+      kind: 'confirmed-without-preview';
+      hash: Hex;
+      returned: bigint | null;
+      cursorAfter: number | null;
+    }
   | { kind: 'refresh-failed'; message: string }
   | { kind: 'other'; message: string };
 
@@ -83,10 +86,7 @@ const toExpectation = (tx: RetainTransaction): RetainExpectation => ({
   expectedReturn: tx.expectedReturn.toString(),
 });
 
-/**
- * The `retain()` flow: its own availability (no pause check; see `retain.ts`), a preview, a
- * re-read right before the wallet, a simulation, and receipt tracking that survives the modal.
- */
+/** Manages retain availability, preview, simulation and receipt tracking. */
 export const useRetain = ({
   onNotice,
   poll = false,
@@ -146,7 +146,7 @@ export const useRetain = ({
 
   /** Compares the receipt and the re-read cursor with what was confirmed. */
   const reconcile = useCallback(
-    async (hash: Hex, receipt: TransactionReceipt, expected: RetainExpectation) => {
+    async (hash: Hex, receipt: TransactionReceipt, expected: RetainExpectation | null) => {
       const returned = getRetainedAmount(receipt);
       let cursorAfter: number | null = null;
       try {
@@ -155,6 +155,10 @@ export const useRetain = ({
       } catch (refreshError) {
         console.error('Failed to refresh the retainer state', refreshError);
         latestNotice.current({ kind: 'refresh-failed', message: getErrorMessage(refreshError) });
+      }
+      if (!expected) {
+        latestNotice.current({ kind: 'confirmed-without-preview', hash, returned, cursorAfter });
+        return;
       }
       const expectedReturn = BigInt(expected.expectedReturn);
       latestNotice.current({

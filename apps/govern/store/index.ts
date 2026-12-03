@@ -16,7 +16,7 @@ export const store = configureStore({
     : undefined,
 });
 
-const selectPersistedState = ({
+export const selectPersistedState = ({
   pendingClaims,
   pendingRetains,
   ownClaimedThrough,
