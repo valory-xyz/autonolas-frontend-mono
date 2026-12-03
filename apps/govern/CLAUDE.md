@@ -46,7 +46,7 @@ Staking incentives are claimed via the `Dispenser.claimStakingIncentivesBatch` c
 
 ### Pause handling (production Dispenser)
 
-`common-util/functions/dispenser-availability.ts` holds the pause rules of the production Dispenser (`DISPENSER.addresses[1]`, verified source), as a table in its docstring:
+The production Dispenser (`DISPENSER.addresses[1]`) applies the following pause rules. Govern checks staking claim availability in `common-util/functions/dispenser-availability.ts`.
 
 - Staking claims (`claimStakingIncentivesBatch`, and the single-target `claimStakingIncentives`) revert while `Dispenser.paused()` is `StakingIncentivesPaused` (2) or `AllPaused` (3).
 - Developer reward claims (`claimOwnerIncentives`) revert while it is `DevIncentivesPaused` (1) or `AllPaused` (3). Govern does not expose them; Build and Marketplace do.
