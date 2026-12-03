@@ -237,6 +237,7 @@ export const RetainModal = ({ onClose }: { onClose: () => void }) => {
 export const RetainStakingIncentives = () => {
   const { isConnected } = useAccount();
   const [showModal, setShowModal] = useState(false);
+  if (process.env.NEXT_PUBLIC_ENABLE_GOVERN_RETAIN !== 'true') return null;
   return (
     <Flex gap={8} vertical>
       <Button

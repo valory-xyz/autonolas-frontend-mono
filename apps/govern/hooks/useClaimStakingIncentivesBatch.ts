@@ -45,6 +45,7 @@ import {
 
 import {
   clearUnansweredWalletRequest,
+  UNSEEN_WALLET_WAIT_MS,
   recordSharedWalletTransaction,
   sendGuardedWalletRequest,
   settleSharedWalletRequest,
@@ -54,8 +55,8 @@ import type { ObservedAvailability } from 'common-util/functions/dispenser-avail
 
 import { useSharedWalletRequest } from './useSharedWalletRequest';
 
-/** Long enough for a congested mainnet; past it the tx is reported as still pending, not resent. */
-export const RECEIPT_TIMEOUT_MS = 20 * 60 * 1000;
+/** Switches a long-running transaction to background receipt checks. */
+export const RECEIPT_TIMEOUT_MS = UNSEEN_WALLET_WAIT_MS;
 /** How often an unconfirmed claim's receipt is looked up again while the modal is open. */
 export const PENDING_RECEIPT_POLL_MS = 15 * 1000;
 

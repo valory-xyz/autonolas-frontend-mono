@@ -75,7 +75,8 @@ Staking incentives are claimed via the `Dispenser.claimStakingIncentivesBatch` c
    - `hooks/useSharedWalletRequest.ts` keeps the controls in sync with the current account’s wallet request across tabs.
    - **Across tabs**: claims and `retain()` take the same browser lock per account before opening the wallet. A local storage entry is written before dispatch and stays until the receipt or the sender's safe nonce proves the request has settled. A second tab can check that entry. A hashless or unreadable request can only be cleared after checking the wallet and acquiring its lock. An identifiable transaction hash stays protected even if its metadata is damaged.
    - **Reloads**: `store/persist.ts` applies per-request and per-nominee changes to the latest shared storage inside a browser lock. A stale tab cannot replace another tab's pending transaction with its own snapshot. `preparing` is omitted, `waiting` becomes `unconfirmed`, and `sending` stays guarded. Valid hashes with damaged metadata stay unconfirmed. When the entire snapshot is unreadable, signing is blocked. The recovery control backs up that snapshot before resetting it after the user checks their wallets.
-   - **Recovery**: for a pending hash, the wallet's original signed transaction can verify `{from, nonce}` locally by matching its hash. The browser stores only the verified identity. A receipt or a consumed nonce at Ethereum's safe block can clear the guard. If the wallet and RPC cannot supply either kind of proof, the request stays pending.
+   - The plan refresh reuses complete historical quotes for up to one minute when the nominee bounds and chain processor are unchanged. Zero-weight quotes are always refreshed, and the selected transaction is re-quoted and simulated at confirmation. A read-only probe against the deployed production mainnet transport confirmed the cursor stateDiff at block 26550327.
+   - **Recovery**: for a pending hash, the wallet's original signed transaction can verify `{from, nonce}` locally by matching its hash. The browser stores only the verified identity. A receipt or a consumed nonce at Ethereum's safe block can clear the guard. For a Safe, the user can provide the Ethereum execution hash and the app checks for a matching execution event emitted by that Safe. After five minutes, a user can explicitly stop tracking a hash that a new RPC lookup still cannot find. This does not cancel the wallet request or send another transaction.
 4. `components/Donate/ClaimStakingIncentivesModal.tsx` + `ClaimPlanPreview.tsx`.
    - `ClaimAvailabilityAlert.tsx` shows why a claim is paused or why availability could not be verified.
    - The modal previews incentives, returns (including withheld credit) and transactions, and explains each contract's cursor advances (`describeTargetPlan`).
@@ -84,7 +85,7 @@ Staking incentives are claimed via the `Dispenser.claimStakingIncentivesBatch` c
 
 ### retain()
 
-`common-util/functions/retain.ts` + `hooks/useRetain.ts` + `components/Donate/RetainStakingIncentives.tsx` (button on the Epoch page).
+`common-util/functions/retain.ts` + `hooks/useRetain.ts` + `components/Donate/RetainStakingIncentives.tsx` (Epoch page, enabled only with `NEXT_PUBLIC_ENABLE_GOVERN_RETAIN=true`).
 
 - `retain()` returns the retainer's share of `[cursor, min(cursor + maxNumClaimingEpochs, epochCounter))` to staking inflation. `computeRetainReturn` skips refunded epochs, uses the full staking incentive when total weight is zero, and divides the weighted sum by 1e18 once per call.
 - Every unprocessed epoch is read, so the eligible range and its total are complete.

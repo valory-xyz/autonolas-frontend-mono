@@ -4,7 +4,11 @@ import { act, render, screen } from '@testing-library/react';
 import { notifySuccess, notifyWarning } from 'libs/util-functions/src';
 import type { useRetain } from 'hooks/useRetain';
 
-import { RetainModal, notifyRetainNotice } from './RetainStakingIncentives';
+import {
+  RetainModal,
+  RetainStakingIncentives,
+  notifyRetainNotice,
+} from './RetainStakingIncentives';
 
 jest.mock('libs/util-functions/src', () => ({
   formatWeiNumber: ({ value }: { value: string }) => String(Number(value)),
@@ -167,4 +171,19 @@ describe('notifyRetainNotice', () => {
       'Nothing was sent. The revised preview is shown; review it and retain again.',
     );
   });
+});
+
+it('keeps the retain control hidden unless the deployment explicitly enables it', () => {
+  const previous = process.env.NEXT_PUBLIC_ENABLE_GOVERN_RETAIN;
+  try {
+    delete process.env.NEXT_PUBLIC_ENABLE_GOVERN_RETAIN;
+    const { rerender } = render(<RetainStakingIncentives />);
+    expect(screen.queryByRole('button', { name: 'Retain Staking Incentives' })).toBeNull();
+    process.env.NEXT_PUBLIC_ENABLE_GOVERN_RETAIN = 'true';
+    rerender(<RetainStakingIncentives />);
+    expect(screen.getByRole('button', { name: 'Retain Staking Incentives' })).toBeEnabled();
+  } finally {
+    if (previous === undefined) delete process.env.NEXT_PUBLIC_ENABLE_GOVERN_RETAIN;
+    else process.env.NEXT_PUBLIC_ENABLE_GOVERN_RETAIN = previous;
+  }
 });

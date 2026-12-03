@@ -15,6 +15,8 @@ import {
   recordSharedWalletTransaction,
   sendGuardedWalletRequest,
   settleSharedWalletRequest,
+  stopTrackingUnseenWalletRequest,
+  UNSEEN_WALLET_WAIT_MS,
   walletRequestSnapshot,
 } from './shared-wallet-request';
 import { installSharedWalletTestBrowser } from './shared-wallet-request.test-utils';
@@ -120,6 +122,33 @@ describe('shared wallet request', () => {
     expect(() => parseWalletRequest(JSON.stringify({ id: '1', hash: '0x123' }))).toThrow(
       'saved wallet request could not be read',
     );
+  });
+
+  it('only releases an unseen hash after the wait and a fresh lookup', async () => {
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(1000);
+    try {
+      await sendGuardedWalletRequest({ ...opts, send: async () => HASH });
+      const clearLocal = jest.fn();
+      await expect(
+        stopTrackingUnseenWalletRequest(ACCOUNT, HASH, client, clearLocal),
+      ).rejects.toThrow('waiting period');
+      expect(clearLocal).not.toHaveBeenCalled();
+      clock.mockReturnValue(1000 + UNSEEN_WALLET_WAIT_MS);
+      getTransaction.mockResolvedValueOnce({ from: ACCOUNT, nonce: 3 });
+      await expect(
+        stopTrackingUnseenWalletRequest(ACCOUNT, HASH, client, clearLocal),
+      ).rejects.toThrow('can now be checked');
+      expect(pending()?.hash).toBe(HASH);
+      getTransactionReceipt.mockRejectedValueOnce(new Error('RPC unavailable'));
+      await expect(
+        stopTrackingUnseenWalletRequest(ACCOUNT, HASH, client, clearLocal),
+      ).rejects.toThrow('RPC unavailable');
+      await stopTrackingUnseenWalletRequest(ACCOUNT, HASH, client, clearLocal);
+      expect(clearLocal).toHaveBeenCalledTimes(1);
+      expect(pending()).toBeNull();
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it('refuses another tab while the wallet is open and while its hash is pending', async () => {

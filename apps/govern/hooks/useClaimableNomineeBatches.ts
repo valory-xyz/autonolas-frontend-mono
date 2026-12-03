@@ -138,7 +138,7 @@ export const useClaimableNomineesBatches = () => {
     ClaimableBatchesRefresh<PlanStep>
   > => {
     if (!account) throw new Error('Connect a wallet to refresh the claim plan.');
-    const fresh = await readClaimPlanInputs(account);
+    const fresh = await readClaimPlanInputs(account, builtFrom.current ?? undefined);
     const freshCursors = cursorsOf(fresh);
     const previous = builtFrom.current ? cursorsOf(builtFrom.current) : null;
     const own = readOwnClaims();

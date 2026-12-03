@@ -1,4 +1,5 @@
 import {
+  type Address,
   type Hex,
   type PublicClient,
   type TransactionReceipt,
@@ -6,6 +7,9 @@ import {
   TransactionNotFoundError,
   TransactionReceiptNotFoundError,
   isHex,
+  isAddressEqual,
+  parseAbiItem,
+  parseEventLogs,
   keccak256,
   parseTransaction,
   recoverTransactionAddress,
@@ -73,4 +77,30 @@ export const readTransactionResolution = async (
     if (nonce > transaction.nonce) return { kind: 'nonce-consumed' };
   }
   return { kind: 'pending', transaction };
+};
+
+const safeExecutionEvents = [
+  parseAbiItem('event ExecutionSuccess(bytes32 txHash, uint256 payment)'),
+  parseAbiItem('event ExecutionFailure(bytes32 txHash, uint256 payment)'),
+  parseAbiItem('event ExecutionSuccess(bytes32 indexed txHash, uint256 payment)'),
+  parseAbiItem('event ExecutionFailure(bytes32 indexed txHash, uint256 payment)'),
+];
+
+export const readSafeExecution = async (
+  client: Pick<TransactionClient, 'getTransactionReceipt'>,
+  safe: Address,
+  safeHash: Hex,
+  executionHash: Hex,
+) => {
+  const receipt = await client.getTransactionReceipt({ hash: executionHash });
+  const logs = receipt.logs.filter(({ address }) => isAddressEqual(address, safe));
+  for (const event of safeExecutionEvents) {
+    // Safe versions use both indexed and unindexed forms of the same execution event.
+    const match = parseEventLogs({ abi: [event], logs }).find(
+      (log) =>
+        'txHash' in log.args && String(log.args.txHash).toLowerCase() === safeHash.toLowerCase(),
+    );
+    if (match) return receipt.status === 'success' && event.name === 'ExecutionSuccess';
+  }
+  throw new Error('That Ethereum receipt does not contain an execution for this Safe proposal.');
 };

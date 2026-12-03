@@ -5,6 +5,9 @@ import {
   type ReplacementReason,
   type TransactionReceipt,
   UserRejectedRequestError,
+  HttpRequestError,
+  RpcRequestError,
+  TimeoutError,
   decodeErrorResult,
   decodeFunctionResult,
   encodeFunctionData,
@@ -58,7 +61,7 @@ export type ClaimError =
   | { kind: 'reverted-after-simulation' }
   | { kind: 'quote-changed' }
   | { kind: 'confirmation-required' }
-  | { kind: 'other'; message: string };
+  | { kind: 'rpc-unavailable' | 'contract-reverted' | 'other'; message: string };
 
 const MULTICALL3_ADDRESS = mainnet.contracts.multicall3.address;
 const TOKENOMICS_ADDRESS = (TOKENOMICS.addresses as Record<number, Address>)[mainnet.id];
@@ -274,7 +277,7 @@ const dedupeZeroWeightReturns = async (quotes: TargetQuote[][], blockNumber?: bi
   return next;
 };
 
-/** Computes the effects and required bridge value for each chain in a claim batch. */
+/** Computes bridge value per chain. Sending ETH for a non-Orbit chain reverts with WrongAmount. */
 export const quoteChainClaims = async (
   batch: ClaimBatch,
   account: Address,
@@ -443,6 +446,19 @@ export const toClaimError = (error: unknown): ClaimError => {
   if (findInErrorChain(error, UserRejectedRequestError) !== null)
     return { kind: 'wallet-rejected' };
   const revertReason = getRevertReason(error);
-  const message = getErrorMessage(error);
-  return { kind: 'other', message: revertReason ? `${message} ${revertReason}` : message };
+  if (revertReason || isContractRevert(error)) {
+    return { kind: 'contract-reverted', message: revertReason ?? getErrorMessage(error) };
+  }
+  if (
+    [HttpRequestError, RpcRequestError, TimeoutError].some(
+      (type) => findInErrorChain(error, type) !== null,
+    )
+  ) {
+    return {
+      kind: 'rpc-unavailable',
+      message:
+        'Mainnet could not be reached. Check your wallet for a pending request before trying again.',
+    };
+  }
+  return { kind: 'other', message: getErrorMessage(error) };
 };

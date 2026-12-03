@@ -372,7 +372,7 @@ describe('useClaimStakingIncentivesBatch', () => {
     expect(mockWaitForTransactionReceipt).toHaveBeenCalledWith(
       expect.objectContaining({
         hash: HASH,
-        timeout: 20 * 60 * 1000,
+        timeout: 5 * 60 * 1000,
         onReplaced: expect.any(Function),
       }),
     );

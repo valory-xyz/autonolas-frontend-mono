@@ -158,6 +158,17 @@ export const governSlice = createSlice({
       const retain = state.pendingRetains[account];
       if (retain && 'hash' in retain && retain.hash === hash) retain.transaction = transaction;
     },
+    clearPendingTransaction: (state, action: PayloadAction<{ account: Address; hash: Hex }>) => {
+      const { account, hash } = action.payload;
+      const claims = state.pendingClaims[account]?.filter(
+        (entry) => entry.status !== 'unconfirmed' || entry.hash !== hash,
+      );
+      if (claims?.length) state.pendingClaims[account] = claims;
+      else delete state.pendingClaims[account];
+      const retain = state.pendingRetains[account];
+      if (retain?.status === 'unconfirmed' && retain.hash === hash)
+        delete state.pendingRetains[account];
+    },
     /** Merges a confirmed claim's cursors; recording one twice changes nothing. */
     recordOwnClaims: (state, action: PayloadAction<Cursors>) => {
       Object.entries(action.payload).forEach(([key, through]) => {
@@ -190,6 +201,7 @@ export const {
   setPendingRetain,
   recordOwnClaims,
   recordTransactionIdentity,
+  clearPendingTransaction,
   pruneOwnClaims,
 } = governSlice.actions;
 export const governReducer = governSlice.reducer;

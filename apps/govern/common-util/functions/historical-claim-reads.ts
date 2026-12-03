@@ -21,6 +21,7 @@ import { DISPENSER_ADDRESS, VOTE_WEIGHTING_ADDRESS } from 'common-util/constants
 import { dispenserParams } from 'common-util/config/dispenser';
 import { MAINNET_CHAIN_ID } from 'common-util/constants/chains';
 import { wagmiConfig } from 'common-util/config/wagmi';
+import { nomineeKey } from 'common-util/functions/nominee-key';
 import { getNomineeHash } from 'common-util/functions/nominee-hash';
 
 import type { EpochEffect, TargetHistory } from './historical-claim-plan';
@@ -30,7 +31,7 @@ import { readChainStates } from './staking-incentives-claim';
 export const QUOTE_CHUNK_EPOCHS = 16;
 /** Targets quoted at once, to stay within public RPC rate limits. */
 const QUOTE_CONCURRENCY = 4;
-/** DispenserProxy slot for mapLastClaimedStakingEpochs, verified against source and on-chain reads. */
+/** The cursor is in slot 5 after both limits, packed owner and pause flags, Treasury and VoteWeighting. */
 export const CURSOR_MAPPING_SLOT = BigInt(5);
 
 export const cursorSlotOf = (nomineeHash: Hex) =>
@@ -92,7 +93,7 @@ export type ClaimCandidate = {
 
 type NomineeStruct = { account: Hex; chainId: bigint };
 
-/** Reads current and removed nominees and their bounds, excluding the placeholder and retainer. */
+/** Reads current and removed nominees. Staking claims revert with WrongAccount for the retainer. */
 export const readClaimCandidates = async (): Promise<ClaimCandidate[]> => {
   const [current, removed, retainer] = await readContracts(wagmiConfig, {
     allowFailure: false,
@@ -317,33 +318,45 @@ const quoteTarget = async (
   return history;
 };
 
+const PREVIEW_QUOTE_MAX_AGE_MS = 60_000;
+const historySources = new WeakMap<
+  TargetHistory,
+  { processor: Address; account: Address; decimals: bigint; quotedAt: number }
+>();
+
 /** Quotes each candidate and keeps failed reads visible as unverified histories. */
 export const readTargetHistories = async (
   candidates: ClaimCandidate[],
   epochCounter: number,
   account: Address,
+  previous: TargetHistory[] = [],
 ): Promise<{ histories: TargetHistory[]; withheldByChain: Partial<Record<number, bigint>> }> => {
   const claimable = candidates.filter((c) => isClaimable(c, epochCounter));
   const chainIds = [...new Set(claimable.map((c) => c.chainId))];
   const chainStates = await Promise.allSettled(chainIds.map((id) => readChainStates([id])));
-  const decimalsByChain = new Map<number, bigint | Error>();
+  const chainStateById = new Map<
+    number,
+    Awaited<ReturnType<typeof readChainStates>>[number] | Error
+  >();
+  const previousByNominee = new Map(
+    previous.map((history) => [nomineeKey(history.chainId, history.target), history]),
+  );
+  const now = Date.now();
   const withheldByChain: Partial<Record<number, bigint>> = {};
   chainIds.forEach((chainId, i) => {
     const state = chainStates[i];
-    decimalsByChain.set(
+    chainStateById.set(
       chainId,
-      state.status === 'fulfilled'
-        ? state.value[0].bridgingDecimals
-        : new Error(getErrorMessage(state.reason)),
+      state.status === 'fulfilled' ? state.value[0] : new Error(getErrorMessage(state.reason)),
     );
     if (state.status === 'fulfilled') withheldByChain[chainId] = state.value[0].withheldAmount;
   });
 
-  const histories = await mapWithConcurrency(claimable, QUOTE_CONCURRENCY, (candidate) => {
+  const histories = await mapWithConcurrency(claimable, QUOTE_CONCURRENCY, async (candidate) => {
     const bound = boundOf(candidate, epochCounter);
-    const decimals = decimalsByChain.get(candidate.chainId);
-    if (decimals === undefined || decimals instanceof Error) {
-      return Promise.resolve<TargetHistory>({
+    const chain = chainStateById.get(candidate.chainId);
+    if (chain === undefined || chain instanceof Error) {
+      return {
         target: candidate.target,
         chainId: candidate.chainId,
         cursor: candidate.cursor,
@@ -351,11 +364,36 @@ export const readTargetHistories = async (
         removedEpoch: candidate.removedEpoch,
         epochs: [],
         incompleteReason: `Chain ${candidate.chainId} could not be quoted: ${
-          decimals instanceof Error ? decimals.message : 'no deposit processor state'
+          chain instanceof Error ? chain.message : 'no deposit processor state'
         }`,
-      });
+      };
     }
-    return quoteTarget(candidate, bound, decimals, account);
+    const earlier = previousByNominee.get(nomineeKey(candidate.chainId, candidate.target));
+    const source = earlier && historySources.get(earlier);
+    // Zero-weight refunds are shared across nominees and can change without a local cursor move.
+    if (
+      earlier &&
+      source &&
+      !earlier.incompleteReason &&
+      !earlier.epochs.some((epoch) => epoch.zeroWeight) &&
+      earlier.cursor === candidate.cursor &&
+      earlier.bound === bound &&
+      earlier.removedEpoch === candidate.removedEpoch &&
+      source.processor === chain.processor &&
+      source.account === account &&
+      source.decimals === chain.bridgingDecimals &&
+      now - source.quotedAt < PREVIEW_QUOTE_MAX_AGE_MS
+    ) {
+      return earlier;
+    }
+    const history = await quoteTarget(candidate, bound, chain.bridgingDecimals, account);
+    historySources.set(history, {
+      processor: chain.processor,
+      account,
+      decimals: chain.bridgingDecimals,
+      quotedAt: now,
+    });
+    return history;
   });
   return { histories, withheldByChain };
 };
@@ -368,12 +406,16 @@ export type ClaimPlanInputs = {
 };
 
 /** Everything the plan is built from, read fresh. */
-export const readClaimPlanInputs = async (account: Address): Promise<ClaimPlanInputs> => {
+export const readClaimPlanInputs = async (
+  account: Address,
+  previous?: ClaimPlanInputs,
+): Promise<ClaimPlanInputs> => {
   const [bounds, candidates] = await Promise.all([readClaimBounds(), readClaimCandidates()]);
   const { histories, withheldByChain } = await readTargetHistories(
     candidates,
     bounds.epochCounter,
     account,
+    previous?.histories,
   );
   return { bounds, candidates, histories, withheldByChain };
 };

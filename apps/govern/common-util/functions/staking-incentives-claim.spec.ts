@@ -815,7 +815,7 @@ describe('claim error classification', () => {
 
   it('names the decoded revert in the message of an unrelated contract revert', () => {
     expect(toClaimError(revert)).toEqual({
-      kind: 'other',
+      kind: 'contract-reverted',
       message: expect.stringContaining('WrongAmount(1, 0)'),
     });
   });
@@ -843,13 +843,16 @@ describe('claim error classification', () => {
 
     const error = toClaimError(builtinRevert);
 
-    expect(error).toEqual({ kind: 'other', message: builtinRevert.shortMessage });
+    expect(error).toEqual({ kind: 'contract-reverted', message: builtinRevert.shortMessage });
     expect(builtinRevert.shortMessage).toContain(reason);
   });
 
   it('falls back to the short message, a rejected string, or a generic one', () => {
     const rpcError = new HttpRequestError({ url: 'https://rpc.example' });
-    expect(toClaimError(rpcError)).toEqual({ kind: 'other', message: rpcError.shortMessage });
+    expect(toClaimError(rpcError)).toEqual({
+      kind: 'rpc-unavailable',
+      message: expect.stringContaining('Mainnet could not be reached'),
+    });
     expect(toClaimError('boom')).toEqual({ kind: 'other', message: 'boom' });
     expect(toClaimError(null)).toEqual({ kind: 'other', message: 'Unknown error' });
   });

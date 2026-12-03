@@ -1,15 +1,21 @@
 import type { Address, Hex } from 'viem';
 
 import type { TransactionIdentity } from 'store/govern';
-import { unreadableClaimStateSnapshot } from 'store/persist';
+import { loadPersistedClaimState, unreadableClaimStateSnapshot } from 'store/persist';
 
-import { readTransactionResolution } from './pending-transaction';
-import { isRecord, isTransactionHash, isTransactionIdentity } from './transaction-record';
+import { readSafeExecution, readTransactionResolution } from './pending-transaction';
+import {
+  isNonNegativeInteger,
+  isRecord,
+  isTransactionHash,
+  isTransactionIdentity,
+} from './transaction-record';
 
 export type SharedWalletRequest = {
   id: string;
   hash?: Hex;
   transaction?: TransactionIdentity;
+  submittedAt?: number;
 };
 
 const changeEvent = 'govern-wallet-request-changed';
@@ -56,7 +62,12 @@ export const parseWalletRequest = (value: string | null): SharedWalletRequest | 
   if (isTransactionHash(entry.hash)) {
     const transaction = isTransactionIdentity(entry.transaction) ? entry.transaction : undefined;
     // Keep an identifiable transaction even if its local metadata is damaged.
-    return { id: id ?? entry.hash, hash: entry.hash, ...(transaction ? { transaction } : {}) };
+    return {
+      id: id ?? entry.hash,
+      hash: entry.hash,
+      ...(transaction ? { transaction } : {}),
+      ...(isNonNegativeInteger(entry.submittedAt) ? { submittedAt: entry.submittedAt } : {}),
+    };
   }
   if (id && entry.hash === undefined) return { id };
   throw new UnreadableWalletRequest();
@@ -82,10 +93,7 @@ export const checkSharedWalletRequest = async (
 ) => {
   if (!window.navigator.locks) throw new Error(coordinationError);
   return window.navigator.locks.request(keyFor(account), async () => {
-    const current = read(account);
-    if (current && current.hash !== hash) {
-      throw new Error('The pending wallet request changed. Reopen this form and try again.');
-    }
+    const current = checkRecoveryRequest(account, hash);
 
     const identity = verifiedIdentity ?? current?.transaction;
     // Keep an authenticated identity even if the RPC call fails. The next check can retry it.
@@ -97,7 +105,76 @@ export const checkSharedWalletRequest = async (
     if (current && result.kind === 'pending' && result.transaction && !identity) {
       save(account, { ...current, transaction: result.transaction });
     }
+    if (result.kind === 'pending' && !result.transaction && current?.submittedAt === undefined) {
+      save(account, { id: current?.id ?? hash, hash, submittedAt: Date.now() });
+    }
     return result;
+  });
+};
+
+export const UNSEEN_WALLET_WAIT_MS = 5 * 60 * 1000;
+
+const checkRecoveryRequest = (account: Address, hash: Hex) => {
+  const current = read(account);
+  if (current && current.hash !== hash) {
+    throw new Error('The pending wallet request changed. Reopen this form and try again.');
+  }
+  return current;
+};
+
+export const reconcileSafeWalletRequest = async (
+  account: Address,
+  hash: Hex,
+  executionHash: Hex,
+  client: TransactionClient,
+  clearLocal: () => void,
+) => {
+  if (!window.navigator.locks) throw new Error(coordinationError);
+  return window.navigator.locks.request(keyFor(account), async () => {
+    const current = checkRecoveryRequest(account, hash);
+    const success = await readSafeExecution(client, account, hash, executionHash);
+    clearLocal();
+    if (current) save(account, null);
+    return success;
+  });
+};
+
+/** Releases local tracking only after an explicit wallet check and another successful RPC lookup. */
+export const stopTrackingUnseenWalletRequest = async (
+  account: Address,
+  hash: Hex,
+  client: TransactionClient,
+  clearLocal: () => void,
+) => {
+  if (!window.navigator.locks) throw new Error(coordinationError);
+  return window.navigator.locks.request(keyFor(account), async () => {
+    const current = checkRecoveryRequest(account, hash);
+    if (!current) throw new Error('The pending wallet request was already cleared.');
+    if (unreadableClaimStateSnapshot() !== null) {
+      throw new Error('Saved claim activity is unreadable. Check your wallet before resetting it.');
+    }
+    const persisted = loadPersistedClaimState();
+    const records = [
+      ...(persisted?.pendingClaims[account] ?? []),
+      persisted?.pendingRetains[account],
+    ];
+    const tracked = records.find((entry) => entry && 'hash' in entry && entry.hash === hash);
+    const identity =
+      current?.transaction ?? (tracked && 'hash' in tracked ? tracked.transaction : undefined);
+    const result = await readTransactionResolution(client, hash, identity);
+    if (result.kind !== 'pending' || result.transaction) {
+      throw new Error('The transaction can now be checked. Use Check transaction to reconcile it.');
+    }
+    if (
+      current.submittedAt === undefined ||
+      Date.now() - current.submittedAt < UNSEEN_WALLET_WAIT_MS
+    ) {
+      throw new Error(
+        'The waiting period has not finished. Check your wallet and try again later.',
+      );
+    }
+    clearLocal();
+    save(account, null);
   });
 };
 
@@ -160,7 +237,7 @@ export const sendGuardedWalletRequest = <T>({
     }
     let hashSaved = true;
     try {
-      save(account, { id, hash });
+      save(account, { id, hash, submittedAt: Date.now() });
     } catch (error) {
       hashSaved = false;
       // The initial entry still prevents another request. Keep processing the known hash.

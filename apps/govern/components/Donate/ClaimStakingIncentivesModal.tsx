@@ -37,7 +37,10 @@ const modalProps = {
 } as const;
 
 const isClaimFailure = ({ kind }: ClaimNotice) =>
-  kind === 'reverted-after-simulation' || kind === 'other';
+  kind === 'reverted-after-simulation' ||
+  kind === 'contract-reverted' ||
+  kind === 'rpc-unavailable' ||
+  kind === 'other';
 
 const notifyClaimNotice = (notice: ClaimNotice, batchNumber: number) => {
   switch (notice.kind) {
@@ -96,6 +99,12 @@ const notifyClaimNotice = (notice: ClaimNotice, batchNumber: number) => {
       return;
     case 'refresh-failed':
       notifyWarning('Could not refresh the claim list', notice.message);
+      return;
+    case 'contract-reverted':
+      notifyError('The Dispenser rejected the claim', notice.message);
+      return;
+    case 'rpc-unavailable':
+      notifyError('Mainnet RPC request failed', notice.message);
       return;
     case 'other':
       notifyError(

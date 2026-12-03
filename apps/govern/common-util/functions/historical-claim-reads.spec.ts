@@ -212,6 +212,38 @@ describe('readTargetHistories', () => {
     expect(args[0]).toHaveLength(5);
   });
 
+  it('reuses an unchanged historical quote across refreshes and re-quotes moved cursors', async () => {
+    dispenserFor(40, [
+      [1n, 0n],
+      [2n, 0n],
+    ]);
+    const initial = await readTargetHistories([candidate()], 42, ACCOUNT);
+    const start = mockSimulateContract.mock.calls.length;
+
+    const reused = await readTargetHistories([candidate()], 42, ACCOUNT, initial.histories);
+    expect(reused.histories[0]).toBe(initial.histories[0]);
+    expect(mockSimulateContract).toHaveBeenCalledTimes(start);
+
+    dispenserFor(41, [[2n, 0n]]);
+    const moved = await readTargetHistories(
+      [candidate({ cursor: 41 })],
+      42,
+      ACCOUNT,
+      initial.histories,
+    );
+    expect(moved.histories[0]).toMatchObject({ cursor: 41 });
+    expect(mockSimulateContract).toHaveBeenCalledTimes(start + 1);
+  });
+
+  it('re-quotes zero-weight refunds because another nominee can process them', async () => {
+    dispenserFor(40, [[0n, 3n]], { zeroWeight: [40] });
+    const before = await readTargetHistories([candidate()], 41, ACCOUNT);
+    dispenserFor(40, [[0n, 0n]]);
+    const after = await readTargetHistories([candidate()], 41, ACCOUNT, before.histories);
+    expect(mockSimulateContract).toHaveBeenCalledTimes(2);
+    expect(after.histories[0].epochs[0].returnAmount).toBe(0n);
+  });
+
   it('stops a removed nominee at its removal epoch', async () => {
     dispenserFor(38, [
       [BigInt(0), BigInt(0)],

@@ -1,7 +1,13 @@
-import { keccak256 } from 'viem';
+import {
+  encodeAbiParameters,
+  encodeEventTopics,
+  keccak256,
+  parseAbiItem,
+  type TransactionReceipt,
+} from 'viem';
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 
-import { verifySignedTransactionIdentity } from './pending-transaction';
+import { readSafeExecution, verifySignedTransactionIdentity } from './pending-transaction';
 
 const makeSignedTransaction = async (chainId = 1) => {
   const account = privateKeyToAccount(generatePrivateKey());
@@ -36,5 +42,59 @@ describe('verifySignedTransactionIdentity', () => {
     await expect(verifySignedTransactionIdentity(second.hash, second.signed)).rejects.toThrow(
       'different chain',
     );
+  });
+});
+
+describe('readSafeExecution', () => {
+  const safe = `0x${'1'.repeat(40)}` as const;
+  const wrongSafe = `0x${'2'.repeat(40)}` as const;
+  const safeHash = `0x${'3'.repeat(64)}` as const;
+  const executionHash = `0x${'4'.repeat(64)}` as const;
+
+  it.each([false, true])(
+    'matches both forms of a Safe execution event (indexed=%s)',
+    async (indexed) => {
+      const event = indexed
+        ? parseAbiItem('event ExecutionSuccess(bytes32 indexed txHash, uint256 payment)')
+        : parseAbiItem('event ExecutionSuccess(bytes32 txHash, uint256 payment)');
+      const topics = indexed
+        ? encodeEventTopics({
+            abi: [event],
+            eventName: 'ExecutionSuccess',
+            args: { txHash: safeHash },
+          })
+        : encodeEventTopics({ abi: [event], eventName: 'ExecutionSuccess' });
+      const data = indexed
+        ? encodeAbiParameters([{ type: 'uint256' }], [0n])
+        : encodeAbiParameters([{ type: 'bytes32' }, { type: 'uint256' }], [safeHash, 0n]);
+      const receipt = {
+        status: 'success',
+        logs: [{ address: safe, topics, data }],
+      } as TransactionReceipt;
+      const client = { getTransactionReceipt: jest.fn().mockResolvedValue(receipt) };
+      await expect(readSafeExecution(client, safe, safeHash, executionHash)).resolves.toBe(true);
+      await expect(readSafeExecution(client, wrongSafe, safeHash, executionHash)).rejects.toThrow(
+        'does not contain',
+      );
+      await expect(readSafeExecution(client, safe, executionHash, executionHash)).rejects.toThrow(
+        'does not contain',
+      );
+    },
+  );
+
+  it('recognizes Safe execution failure even when the outer transaction succeeded', async () => {
+    const event = parseAbiItem('event ExecutionFailure(bytes32 indexed txHash, uint256 payment)');
+    const topics = encodeEventTopics({
+      abi: [event],
+      eventName: 'ExecutionFailure',
+      args: { txHash: safeHash },
+    });
+    const data = encodeAbiParameters([{ type: 'uint256' }], [0n]);
+    const receipt = {
+      status: 'success',
+      logs: [{ address: safe, topics, data }],
+    } as TransactionReceipt;
+    const client = { getTransactionReceipt: jest.fn().mockResolvedValue(receipt) };
+    await expect(readSafeExecution(client, safe, safeHash, executionHash)).resolves.toBe(false);
   });
 });

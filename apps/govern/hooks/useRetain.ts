@@ -27,6 +27,7 @@ import {
 
 import {
   clearUnansweredWalletRequest,
+  UNSEEN_WALLET_WAIT_MS,
   recordSharedWalletTransaction,
   sendGuardedWalletRequest,
   settleSharedWalletRequest,
@@ -35,8 +36,8 @@ import {
 import { useSharedWalletRequest } from './useSharedWalletRequest';
 
 export const RETAIN_QUERY_KEY = ['govern', 'retain-state'] as const;
-/** Long enough for a congested mainnet; past it the tx is reported as still pending, not resent. */
-export const RETAIN_RECEIPT_TIMEOUT_MS = 20 * 60 * 1000;
+/** Switches a long-running transaction to background receipt checks. */
+export const RETAIN_RECEIPT_TIMEOUT_MS = UNSEEN_WALLET_WAIT_MS;
 export const RETAIN_RECEIPT_POLL_MS = 15 * 1000;
 /** How often an open retain view re-reads the state, so a concurrent retain is shown. */
 export const RETAIN_STATE_POLL_MS = 30 * 1000;
@@ -378,7 +379,7 @@ export const useRetain = ({
       onNotice(
         claimError.kind === 'wallet-rejected'
           ? { kind: 'wallet-rejected' }
-          : { kind: 'other', message: claimError.kind === 'other' ? claimError.message : '' },
+          : { kind: 'other', message: 'message' in claimError ? claimError.message : '' },
       );
     } finally {
       if (mountedRef.current) setPhase('idle');
