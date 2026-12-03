@@ -1,0 +1,144 @@
+import { getBlock, readContract, readContracts } from '@wagmi/core';
+import type { Abi, Address } from 'viem';
+
+import { TREASURY } from 'libs/util-contracts/src/lib/abiAndAddresses';
+
+import { wagmiConfig } from 'common-util/config/wagmi';
+import { dispenserParams } from 'common-util/config/dispenser';
+import { MAINNET_CHAIN_ID } from 'common-util/constants/chains';
+import { UNVERIFIED_MESSAGE } from 'common-util/constants/availability';
+
+export enum DispenserPause {
+  Unpaused = 0,
+  DevIncentivesPaused = 1,
+  StakingIncentivesPaused = 2,
+  AllPaused = 3,
+}
+
+export const TREASURY_UNPAUSED = 1;
+export const TREASURY_PAUSED = 2;
+
+export type PauseReadings = {
+  dispenserPaused: number;
+  treasuryPaused: number;
+  /** The Treasury the Dispenser pointed to at `blockNumber`. */
+  treasury: Address;
+  /** Every value above was read at this block. */
+  blockNumber: bigint;
+};
+
+export type ActionAvailability =
+  | { status: 'available' }
+  | { status: 'paused'; reason: string }
+  | { status: 'unverified'; reason: string };
+
+/** Records the read start sequence and, when available, the block read. */
+export type Observation = { seq: number; blockNumber?: bigint };
+export type ObservedAvailability =
+  | (Exclude<ActionAvailability, { status: 'unverified' }> & {
+      observed: Observation & { blockNumber: bigint };
+    })
+  | (Extract<ActionAvailability, { status: 'unverified' }> & { observed: Observation });
+
+let lastObservationSeq = 0;
+export const nextObservationSeq = () => {
+  lastObservationSeq += 1;
+  return lastObservationSeq;
+};
+
+/** True when `a` was observed after `b`: by block when both have one, else by start order. */
+export const isNewerObservation = (a: Observation, b: Observation) =>
+  a.blockNumber !== undefined && b.blockNumber !== undefined && a.blockNumber !== b.blockNumber
+    ? a.blockNumber > b.blockNumber
+    : a.seq > b.seq;
+
+const isKnownDispenserPause = (value: number): value is DispenserPause =>
+  Number.isInteger(value) && value >= DispenserPause.Unpaused && value <= DispenserPause.AllPaused;
+
+const isKnownTreasuryPause = (value: number) =>
+  value === TREASURY_UNPAUSED || value === TREASURY_PAUSED;
+
+export const getStakingClaimAvailability = ({
+  dispenserPaused,
+  treasuryPaused,
+}: Pick<PauseReadings, 'dispenserPaused' | 'treasuryPaused'>): ActionAvailability => {
+  if (!isKnownDispenserPause(dispenserPaused) || !isKnownTreasuryPause(treasuryPaused)) {
+    return {
+      status: 'unverified',
+      reason: `${UNVERIFIED_MESSAGE}: unexpected pause state (Dispenser ${dispenserPaused}, Treasury ${treasuryPaused}).`,
+    };
+  }
+
+  if (
+    dispenserPaused === DispenserPause.StakingIncentivesPaused ||
+    dispenserPaused === DispenserPause.AllPaused
+  ) {
+    const scope =
+      dispenserPaused === DispenserPause.AllPaused ? 'all incentives' : 'staking incentives';
+    return {
+      status: 'paused',
+      reason: `Staking incentive claims are paused: the Dispenser has paused ${scope}. Try again once governance unpauses it.`,
+    };
+  }
+  if (treasuryPaused === TREASURY_PAUSED) {
+    return {
+      status: 'paused',
+      reason: `Staking incentive claims are paused: the Treasury is paused, and the Dispenser rejects claims while it is. Try again once governance unpauses it.`,
+    };
+  }
+  return { status: 'available' };
+};
+
+/** Reads both pause flags and the Dispenser’s Treasury address at one block. */
+export const readPauseReadings = async (block?: bigint): Promise<PauseReadings> => {
+  // The latest-block request bypasses Viem's block-number cache and pending read deduplication.
+  const blockNumber =
+    block ??
+    (
+      await getBlock(wagmiConfig, {
+        chainId: MAINNET_CHAIN_ID,
+        blockTag: 'latest',
+      })
+    ).number;
+  const [dispenserPaused, treasury] = await readContracts(wagmiConfig, {
+    allowFailure: false,
+    blockNumber,
+    contracts: [
+      { ...dispenserParams, functionName: 'paused' },
+      { ...dispenserParams, functionName: 'treasury' },
+    ],
+  });
+  const treasuryPaused = await readContract(wagmiConfig, {
+    address: treasury as Address,
+    abi: TREASURY.abi as Abi,
+    chainId: MAINNET_CHAIN_ID,
+    functionName: 'paused',
+    blockNumber,
+  });
+  return {
+    dispenserPaused: Number(dispenserPaused),
+    treasuryPaused: Number(treasuryPaused),
+    treasury: treasury as Address,
+    blockNumber,
+  };
+};
+
+export const checkStakingClaimAvailability = async (
+  read: () => Promise<PauseReadings> = readPauseReadings,
+): Promise<ObservedAvailability> => {
+  const seq = nextObservationSeq();
+  try {
+    const readings = await read();
+    return {
+      ...getStakingClaimAvailability(readings),
+      observed: { seq, blockNumber: readings.blockNumber },
+    };
+  } catch (error) {
+    console.error('Failed to read the Dispenser pause state', error);
+    return {
+      status: 'unverified',
+      reason: `${UNVERIFIED_MESSAGE}: the pause state could not be read. The claim is held until it can be checked.`,
+      observed: { seq },
+    };
+  }
+};

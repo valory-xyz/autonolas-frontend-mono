@@ -1,134 +1,23 @@
-import type { Address } from 'viem';
-
-import type { StakingContract } from 'types';
+import type { Hex } from 'viem';
 
 import {
-  buildClaimBatches,
+  type PreparedSummary,
+  claimedThroughOfPrepared,
+  diffClaim,
   getCursorChange,
-  claimedThroughOf,
   getExpectedCursors,
   getRefreshChange,
+  summarizePrepared,
 } from './claim-batches';
+import { nomineeKey } from './nominee-key';
 
-const A: Address = '0x000000000000000000000000000000000000000a';
-const B: Address = '0x000000000000000000000000000000000000000b';
-const C: Address = '0x000000000000000000000000000000000000000c';
-
-const nominee = (address: Address, chainId: number) =>
-  ({ address, chainId }) as unknown as StakingContract;
-
-describe('buildClaimBatches', () => {
-  const nominees = [nominee(B, 100), nominee(A, 100), nominee(C, 42161)];
-  const relativeWeights = { [A]: 5, [B]: 5, [C]: 5 };
-
-  it('groups claimable nominees by chain, sorted, one epoch per batch', () => {
-    const batches = buildClaimBatches({
-      nominees,
-      lastClaimedEpochs: { [A]: 9, [B]: 8, [C]: 9 },
-      currentEpoch: 10,
-      minStakingWeight: 1,
-      relativeWeights,
-    });
-
-    expect(batches).toEqual([
-      [
-        [100, 42161],
-        [[A, B], [C]],
-      ],
-      [[100], [[B]]],
-    ]);
-  });
-
-  it('drops nominees whose cursor already reached the current epoch', () => {
-    const batches = buildClaimBatches({
-      nominees,
-      lastClaimedEpochs: { [A]: 10, [B]: 10, [C]: 9 },
-      currentEpoch: 10,
-      minStakingWeight: 1,
-      relativeWeights,
-    });
-
-    expect(batches).toEqual([[[42161], [[C]]]]);
-  });
-
-  it.each([
-    ['vote weight', { relativeWeights: { [A]: 5, [B]: 5 } }],
-    ['claim cursor', { lastClaimedEpochs: { [A]: 9, [B]: 9 } }],
-  ])('throws on a nominee with no %s instead of dropping it as claimed', (what, override) => {
-    expect(() =>
-      buildClaimBatches({
-        nominees,
-        lastClaimedEpochs: { [A]: 9, [B]: 9, [C]: 9 },
-        currentEpoch: 10,
-        minStakingWeight: 1,
-        relativeWeights,
-        ...override,
-      }),
-    ).toThrow(`Could not read the ${what} of staking contract ${C}`);
-  });
-
-  it('drops nominees below the minimum staking weight', () => {
-    const batches = buildClaimBatches({
-      nominees,
-      lastClaimedEpochs: { [A]: 9, [B]: 9, [C]: 9 },
-      currentEpoch: 10,
-      minStakingWeight: 6,
-      relativeWeights: { ...relativeWeights, [C]: 7 },
-    });
-
-    expect(batches).toEqual([[[42161], [[C]]]]);
-  });
-});
-
-describe('buildClaimBatches boundaries', () => {
-  it('batches a contract whose weight equals the minimum', () => {
-    const batches = buildClaimBatches({
-      nominees: [nominee(A, 100)],
-      lastClaimedEpochs: { [A]: 9 },
-      currentEpoch: 10,
-      minStakingWeight: 5,
-      relativeWeights: { [A]: 5 },
-    });
-
-    expect(batches).toEqual([[[100], [[A]]]]);
-  });
-
-  it('splits more than 10 claimable contracts of one chain into batches of 10', () => {
-    const addresses = Array.from(
-      { length: 11 },
-      (_, i) => `0x${(i + 1).toString(16).padStart(40, '0')}` as Address,
-    );
-
-    const batches = buildClaimBatches({
-      nominees: addresses.map((address) => nominee(address, 100)),
-      lastClaimedEpochs: Object.fromEntries(addresses.map((address) => [address, 9])),
-      currentEpoch: 10,
-      minStakingWeight: 1,
-      relativeWeights: Object.fromEntries(addresses.map((address) => [address, 5])),
-    });
-
-    expect(batches.map(([chainIds, targets]) => [chainIds, targets[0].length])).toEqual([
-      [[100], 10],
-      [[100], 1],
-    ]);
-  });
-
-  it('gives a failed weight read as the cause of the missing weight', () => {
-    const readError = new Error('execution reverted');
-
-    const build = () =>
-      buildClaimBatches({
-        nominees: [nominee(A, 100)],
-        lastClaimedEpochs: { [A]: 9 },
-        currentEpoch: 10,
-        minStakingWeight: 1,
-        relativeWeights: {},
-        weightReadErrors: { [A]: readError },
-      });
-
-    expect(build).toThrow(expect.objectContaining({ cause: readError }));
-  });
-});
+const T1 = `0x${'0'.repeat(24)}${'1'.repeat(40)}` as Hex;
+const T2 = `0x${'0'.repeat(24)}${'2'.repeat(40)}` as Hex;
+// Cursor maps are keyed by nominee: chain and address together.
+const A = nomineeKey(100, T1);
+const B = nomineeKey(100, T2);
+const C = nomineeKey(137, T1);
+const E = BigInt(10) ** BigInt(18);
 
 describe('own claims', () => {
   it('expects each cursor at the larger of the built one and the own claim', () => {
@@ -139,8 +28,10 @@ describe('own claims', () => {
     expect(getExpectedCursors(null, { [A]: 11 })).toBeNull();
   });
 
-  it('moves each claimed target one epoch past what was expected, skipping unknown ones', () => {
-    expect(claimedThroughOf({ [A]: 9, [B]: 9 }, [[100], [[A, C]]])).toEqual({ [A]: 10 });
+  it('keeps the cursors of one address on two chains apart', () => {
+    expect(getExpectedCursors({ [A]: 9, [C]: 30 }, { [A]: 11 })).toEqual({ [A]: 11, [C]: 30 });
+    expect(nomineeKey(100, T1)).not.toBe(nomineeKey(137, T1));
+    expect(nomineeKey(100, T1.toUpperCase())).toBe(nomineeKey(100, T1));
   });
 });
 
@@ -161,5 +52,123 @@ describe('getCursorChange', () => {
   it('reports a staking contract the batches were not built from as concurrent', () => {
     // C has no expected cursor to compare against, so its claim cannot be one of the user's.
     expect(getCursorChange(cursors, cursors, { ...cursors, [C]: 3 })).toBe('concurrent');
+  });
+
+  it('does not read a move on another chain as a move of the same address here', () => {
+    const built = { [A]: 9, [C]: 9 };
+    expect(getCursorChange(built, { [A]: 10, [C]: 9 }, { [A]: 10, [C]: 9 })).toBe('own-claims');
+    expect(getCursorChange(built, { [A]: 10, [C]: 9 }, { [A]: 10, [C]: 10 })).toBe('concurrent');
+  });
+});
+
+const reviewed = {
+  batch: [[100], [[T1, T2]]] as [number[], Hex[][]],
+  numClaimedEpochs: 1,
+  entries: [
+    { target: T1, chainId: 100, fromEpoch: 40, toEpoch: 41, incentive: E, returnAmount: BigInt(0) },
+    { target: T2, chainId: 100, fromEpoch: 42, toEpoch: 43, incentive: E, returnAmount: E },
+  ],
+  withheldReturns: [{ chainId: 100, amount: BigInt(5) }],
+};
+const preparedFrom = (overrides: Partial<PreparedSummary> = {}): PreparedSummary => ({
+  ...reviewed,
+  value: BigInt(100),
+  gas: BigInt(21_000),
+  maxGasCost: BigInt(1),
+  ...overrides,
+});
+
+describe('diffClaim', () => {
+  it('finds nothing when the prepared claim is what was reviewed', () => {
+    expect(diffClaim(reviewed, preparedFrom())).toEqual([]);
+  });
+
+  it('flags changed targets and stops comparing per target', () => {
+    const prepared = preparedFrom({
+      batch: [[100], [[T1]]],
+      entries: [reviewed.entries[0]],
+    });
+    expect(diffClaim(reviewed, prepared)).toEqual([
+      { kind: 'targets', before: [A, B], after: [A] },
+    ]);
+  });
+
+  it('flags a changed epoch range', () => {
+    const prepared = preparedFrom({
+      entries: [{ ...reviewed.entries[0], fromEpoch: 41, toEpoch: 42 }, reviewed.entries[1]],
+    });
+    expect(diffClaim(reviewed, prepared)).toEqual([
+      { kind: 'epochs', key: A, before: [40, 41], after: [41, 42] },
+    ]);
+  });
+
+  it('flags changed incentives, returns and withheld credit', () => {
+    const prepared = preparedFrom({
+      entries: [
+        { ...reviewed.entries[0], incentive: E + BigInt(1) },
+        { ...reviewed.entries[1], returnAmount: BigInt(0) },
+      ],
+      withheldReturns: [],
+    });
+    expect(diffClaim(reviewed, prepared).map((d) => d.kind)).toEqual([
+      'incentive',
+      'returnAmount',
+      'withheldReturn',
+    ]);
+  });
+
+  it('flags a different numClaimedEpochs', () => {
+    expect(diffClaim(reviewed, preparedFrom({ numClaimedEpochs: 2 }))).toEqual([
+      { kind: 'numClaimedEpochs', before: 1, after: 2 },
+    ]);
+  });
+
+  it('flags more ETH than confirmed, but not less', () => {
+    const confirmed = preparedFrom();
+    expect(diffClaim(confirmed, preparedFrom({ value: BigInt(101) }))).toEqual([
+      { kind: 'value', before: BigInt(100), after: BigInt(101) },
+    ]);
+    expect(diffClaim(confirmed, preparedFrom({ value: BigInt(99) }))).toEqual([]);
+  });
+});
+
+describe('summarizePrepared / claimedThroughOfPrepared', () => {
+  it('summarises the simulated quotes and fees, and records each window end by nominee', () => {
+    const summary = summarizePrepared({
+      batch: [
+        [100, 137],
+        [[T1], [T1]],
+      ],
+      numClaimedEpochs: BigInt(2),
+      quotes: [
+        {
+          chainId: 100,
+          targets: [T1],
+          incentives: [E],
+          returns: [BigInt(0)],
+          fromEpochs: [40],
+          toEpochs: [42],
+          withheldUsed: BigInt(3),
+        },
+        {
+          chainId: 137,
+          targets: [T1],
+          incentives: [BigInt(0)],
+          returns: [E],
+          fromEpochs: [10],
+          toEpochs: [11],
+          withheldUsed: BigInt(0),
+        },
+      ],
+      fees: { value: BigInt(7), gas: BigInt(100), maxGasCost: null },
+    });
+    expect(summary).toMatchObject({
+      numClaimedEpochs: 2,
+      withheldReturns: [{ chainId: 100, amount: BigInt(3) }],
+      value: BigInt(7),
+      gas: BigInt(100),
+      maxGasCost: null,
+    });
+    expect(claimedThroughOfPrepared(summary)).toEqual({ [A]: 42, [C]: 11 });
   });
 });

@@ -8,6 +8,7 @@ on:
   pull_request:
     branches:
       - main
+      - iasonrovis/ope-2034-govern-claims # Base of the stacked Govern claims PR (#494).
       - staging
 
 permissions:

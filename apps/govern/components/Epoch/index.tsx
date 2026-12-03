@@ -12,6 +12,7 @@ import { EpochData } from 'common-util/functions/fetchEpochData';
 import { getFullFormattedDate } from 'common-util/functions/time';
 
 import { ClaimStakingIncentives } from '../Donate/ClaimStakingIncentives';
+import { RetainStakingIncentives } from '../Donate/RetainStakingIncentives';
 import { useThresholdData } from '../Donate/hooks';
 import { EpochCheckpointRow, EpochStatus } from './styles';
 
@@ -131,6 +132,7 @@ export const EpochPage = ({ initialEpochData }: EpochPageProps) => {
 
           <Text type="secondary">New epochs must be manually triggered by community members</Text>
           <ClaimStakingIncentives />
+          <RetainStakingIncentives />
         </EpochCheckpointRow>
       </Card>
     </StyledMain>

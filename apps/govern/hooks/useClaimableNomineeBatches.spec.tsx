@@ -1,407 +1,273 @@
 import type { ReactNode } from 'react';
 import { Provider } from 'react-redux';
 import { configureStore } from '@reduxjs/toolkit';
-import { act, renderHook } from '@testing-library/react';
-import { type Address, BaseError } from 'viem';
-import { useReadContract, useReadContracts } from 'wagmi';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { act, renderHook, waitFor } from '@testing-library/react';
+import type { Address, Hex } from 'viem';
 
-import { governReducer, recordOwnClaims, setStakingContracts } from 'store/govern';
-import type { ClaimBatch } from 'common-util/functions/staking-incentives-claim';
-import { useNomineesWeights } from 'hooks/useNomineesWeights';
-import { useEpochCounter, useEpochTokenomics } from 'components/Donate/hooks';
-import type { StakingContract } from 'types';
+import { governReducer, recordOwnClaims, setPendingClaim } from 'store/govern';
+import { nomineeKey } from 'common-util/functions/nominee-key';
+import type { EpochEffect } from 'common-util/functions/historical-claim-plan';
+import type { ClaimPlanInputs } from 'common-util/functions/historical-claim-reads';
 
 import { useClaimableNomineesBatches } from './useClaimableNomineeBatches';
 
-jest.mock('wagmi', () => ({ useReadContract: jest.fn(), useReadContracts: jest.fn() }));
-jest.mock('@tanstack/react-query', () => ({
-  useQueryClient: () => ({ removeQueries: jest.fn() }),
+const ACCOUNT: Address = '0x00000000000000000000000000000000000000aa';
+const A = `0x${'0'.repeat(24)}${'a'.repeat(40)}` as Hex;
+const B = `0x${'0'.repeat(24)}${'b'.repeat(40)}` as Hex;
+const R = `0x${'0'.repeat(24)}${'c'.repeat(40)}` as Hex;
+const E = BigInt(10) ** BigInt(18);
+// Cursor and own-claim maps are keyed by nominee: chain and address together.
+const KA = nomineeKey(100, A);
+
+jest.mock('wagmi', () => ({ useAccount: () => ({ address: ACCOUNT }) }));
+const mockReadInputs = jest.fn();
+jest.mock('common-util/functions/historical-claim-reads', () => ({
+  ...jest.requireActual('common-util/functions/historical-claim-reads'),
+  readClaimPlanInputs: (...args: unknown[]) => mockReadInputs(...args),
 }));
-jest.mock('common-util/functions/nominee-hash', () => ({ getNomineeHash: () => '0xhash' }));
-jest.mock('hooks/useNomineesWeights', () => ({ useNomineesWeights: jest.fn() }));
-jest.mock('components/Donate/hooks', () => ({
-  useEpochCounter: jest.fn(),
-  useEpochTokenomics: jest.fn(),
+jest.mock('@wagmi/core', () => ({
+  readContracts: jest.fn(),
+  readContract: jest.fn(),
+  simulateContract: jest.fn(),
 }));
 
-const A: Address = '0x000000000000000000000000000000000000000a';
-const B: Address = '0x000000000000000000000000000000000000000b';
+/** One epoch per value: a number is an incentive in OLAS, 0 means no effect. */
+const effects = (from: number, values: number[]): EpochEffect[] =>
+  values.map((v, i) => ({
+    epoch: from + i,
+    incentive: BigInt(v) * E,
+    returnAmount: BigInt(0),
+    zeroWeight: false,
+  }));
 
-const nominee = (address: Address, chainId: number) =>
-  ({ address, chainId }) as unknown as StakingContract;
+type Target = { target: Hex; cursor: number; values: number[]; removedEpoch?: number };
+const inputs = (
+  targets: Target[],
+  { epochCounter = 43, maxNumClaimingEpochs = 1 } = {},
+): ClaimPlanInputs => ({
+  bounds: { epochCounter, maxNumClaimingEpochs, maxNumStakingTargets: 10 },
+  withheldByChain: {},
+  candidates: targets.map((t) => ({
+    target: t.target,
+    chainId: 100,
+    cursor: t.cursor,
+    removedEpoch: t.removedEpoch ?? 0,
+    isRemoved: !!t.removedEpoch,
+  })),
+  histories: targets.map((t) => {
+    const bound = t.removedEpoch ? Math.min(t.removedEpoch, epochCounter) : epochCounter;
+    return {
+      target: t.target,
+      chainId: 100,
+      cursor: t.cursor,
+      bound,
+      removedEpoch: t.removedEpoch ?? 0,
+      epochs: effects(t.cursor, t.values.slice(0, bound - t.cursor)),
+    };
+  }),
+});
+
+let store = configureStore({ reducer: { govern: governReducer } });
+let queryClient = new QueryClient();
+const wrapper = ({ children }: { children: ReactNode }) => (
+  <Provider store={store}>
+    <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+  </Provider>
+);
+
+const setup = async () => {
+  const hook = renderHook(() => useClaimableNomineesBatches(), { wrapper });
+  await waitFor(() => expect(hook.result.current.isLoadingClaimableBatches).toBe(false));
+  return hook;
+};
+
+const firstEpochs = (result: { current: ReturnType<typeof useClaimableNomineesBatches> }) =>
+  result.current.nomineesToClaimBatches[0]?.entries.map((e) => [e.target, e.fromEpoch]);
+
+beforeEach(() => {
+  jest.clearAllMocks();
+  jest.spyOn(console, 'error').mockImplementation(() => undefined);
+  store = configureStore({ reducer: { govern: governReducer } });
+  queryClient = new QueryClient();
+});
+afterEach(() => jest.restoreAllMocks());
+
+describe('useClaimableNomineesBatches plan', () => {
+  it('plans from on-chain cursors in cursor order, with the live epoch limit', async () => {
+    mockReadInputs.mockResolvedValue(inputs([{ target: A, cursor: 40, values: [0, 0, 5] }]));
+    const { result } = await setup();
+
+    expect(mockReadInputs).toHaveBeenCalledWith(ACCOUNT);
+    expect(result.current.nomineesToClaimBatches.map((s) => s.entries[0].fromEpoch)).toEqual([
+      40, 41, 42,
+    ]);
+    expect(result.current.nomineesToClaimBatches.every((s) => s.numClaimedEpochs === 1)).toBe(true);
+    expect(result.current.plan?.incentive).toBe(BigInt(5) * E);
+  });
+
+  it('includes the eligible history of a removed nominee, up to its removal epoch', async () => {
+    mockReadInputs.mockResolvedValue(
+      inputs([{ target: R, cursor: 38, values: [0, 4, 9, 9], removedEpoch: 40 }]),
+    );
+    const { result } = await setup();
+
+    expect(result.current.plan?.targets[0]).toMatchObject({ removedEpoch: 40, bound: 40 });
+    expect(result.current.nomineesToClaimBatches.map((s) => s.entries[0].fromEpoch)).toEqual([
+      38, 39,
+    ]);
+    expect(result.current.plan?.incentive).toBe(BigInt(4) * E);
+  });
+
+  it('shows a failed first read as an error, not as nothing to claim', async () => {
+    mockReadInputs.mockRejectedValue(new Error('RPC down'));
+    const { result } = await setup();
+
+    expect(result.current.claimableBatchesError).toBe('RPC down');
+    expect(result.current.plan).toBeNull();
+  });
+
+  it('does not show an epoch an own claim took when the read lags it', async () => {
+    store.dispatch(recordOwnClaims({ [KA]: 41 }));
+    mockReadInputs.mockResolvedValue(inputs([{ target: A, cursor: 40, values: [3, 0, 5] }]));
+    const { result } = await setup();
+
+    expect(firstEpochs(result)).toEqual([[A, 41]]);
+    expect(result.current.plan?.incentive).toBe(BigInt(5) * E);
+  });
+
+  it('keeps a pending hash when an independent claim has already moved the cursor', async () => {
+    store.dispatch(
+      setPendingClaim({
+        account: ACCOUNT,
+        run: 1,
+        pending: { status: 'unconfirmed', hash: '0xa', claimedThrough: { [KA]: 41 } },
+      }),
+    );
+    mockReadInputs.mockResolvedValue(inputs([{ target: A, cursor: 41, values: [0, 5] }]));
+
+    await setup();
+
+    expect(store.getState().govern.pendingClaims[ACCOUNT]).toMatchObject([
+      { status: 'unconfirmed', hash: '0xa' },
+    ]);
+    expect(store.getState().govern.ownClaimedThrough).toEqual({});
+  });
+
+  it('keeps a persisted claim (and so refuses new ones) while its window is not processed', async () => {
+    store.dispatch(
+      setPendingClaim({
+        account: ACCOUNT,
+        run: 1,
+        pending: { status: 'unconfirmed', hash: '0xa', claimedThrough: { [KA]: 41 } },
+      }),
+    );
+    mockReadInputs.mockResolvedValue(inputs([{ target: A, cursor: 40, values: [3, 5] }]));
+
+    await setup();
+
+    expect(store.getState().govern.pendingClaims[ACCOUNT]).toHaveLength(1);
+  });
+
+  it('keeps the cursors of one address on two chains apart', async () => {
+    store.dispatch(recordOwnClaims({ [nomineeKey(137, A)]: 42 }));
+    mockReadInputs.mockResolvedValue(inputs([{ target: A, cursor: 40, values: [3, 0, 5] }]));
+    const { result } = await setup();
+    // The chain-137 claim does not move the chain-100 nominee.
+    expect(firstEpochs(result)).toEqual([[A, 40]]);
+  });
+});
 
 describe('useClaimableNomineesBatches refetchClaimableBatches', () => {
-  const nominees = [nominee(A, 100), nominee(B, 100)];
-  const cursorReads = (a: number, b: number) => [
-    { status: 'success', result: BigInt(a) },
-    { status: 'success', result: BigInt(b) },
-  ];
-  const mockRefetch = jest.fn();
-  // One store per test, shared by every mount in it, as the app shares one across modal reopens.
-  let store = configureStore({ reducer: { govern: governReducer } });
-  const wrapper = ({ children }: { children: ReactNode }) => (
-    <Provider store={store}>{children}</Provider>
-  );
-  const renderBatchesHook = () => renderHook(() => useClaimableNomineesBatches(), { wrapper });
-  /** A confirmed claim of `batch`, recorded as the claim hook does. */
-  const recordClaim = (hook: ReturnType<typeof useClaimableNomineesBatches>, batch: ClaimBatch) =>
-    store.dispatch(recordOwnClaims(hook.getClaimedThrough(batch)));
-  const mockCursorQuery = (data: unknown, error: Error | null = null) =>
-    jest.mocked(useReadContracts).mockReturnValue({
-      data,
-      error,
-      isLoading: false,
-      queryKey: ['cursors'],
-      refetch: mockRefetch,
-    } as never);
-
-  const mockBatchReads = ({
-    epoch = 10,
-    reads = cursorReads(9, 9),
-  }: { epoch?: number | null; reads?: unknown } = {}) => {
-    jest.mocked(useEpochCounter).mockReturnValue({ data: epoch, isLoading: false } as never);
-    jest.mocked(useEpochTokenomics).mockReturnValue({ data: { endTime: 1 } } as never);
-    jest.mocked(useReadContract).mockReturnValue({ data: 100, isLoading: false } as never);
-    mockCursorQuery(reads);
-    jest.mocked(useNomineesWeights).mockReturnValue({
-      data: { [A]: { percentage: 5 }, [B]: { percentage: 5 } },
-    } as never);
-  };
-  const renderBatches = (reads?: Parameters<typeof mockBatchReads>[0]) => {
-    mockBatchReads(reads);
-    return renderBatchesHook().result;
-  };
-
-  beforeEach(() => {
-    jest.clearAllMocks();
-    store = configureStore({ reducer: { govern: governReducer } });
-    store.dispatch(setStakingContracts(nominees));
-  });
-
-  it('compares against cursors that loaded after the first render', async () => {
-    renderBatches({ reads: null });
-    const view = renderBatchesHook();
-    // The cursors arrive on a later render, as they do in the app.
-    mockCursorQuery(cursorReads(9, 9));
-    view.rerender();
-    act(() => recordClaim(view.result.current, [[100], [[A]]]));
-
-    // A refetch also refills the cache, as the query does in the app.
-    mockRefetch.mockImplementation(async () => {
-      mockCursorQuery(cursorReads(10, 9));
-      return { data: cursorReads(10, 9) };
-    });
-    const ownClaim = await act(() => view.result.current.refetchClaimableBatches());
-    const unchanged = await act(() => view.result.current.refetchClaimableBatches());
-
-    expect(ownClaim.change).toBe('own-claims');
-    expect(unchanged.change).toBe('none');
-  });
-
-  it('rebuilds the batches from fresh cursors and reports that one moved', async () => {
-    const result = renderBatches();
-    expect(result.current.nomineesToClaimBatches).toEqual([[[100], [[A, B]]]]);
-    mockRefetch.mockResolvedValue({ data: cursorReads(10, 9) });
-
-    const refresh = await result.current.refetchClaimableBatches();
-
-    expect(mockRefetch).toHaveBeenCalledWith({ throwOnError: true });
-    expect(refresh).toEqual({
-      batches: [[[100], [[B]]]],
-      change: 'concurrent',
-    });
-  });
-
   it('reports unchanged cursors when nobody claimed meanwhile', async () => {
-    const result = renderBatches();
-    mockRefetch.mockResolvedValue({ data: cursorReads(9, 9) });
+    mockReadInputs.mockResolvedValue(inputs([{ target: A, cursor: 40, values: [0, 0, 5] }]));
+    const { result } = await setup();
 
-    const refresh = await result.current.refetchClaimableBatches();
-
-    expect(refresh).toEqual({
-      batches: [[[100], [[A, B]]]],
-      change: 'none',
+    let refresh: Awaited<ReturnType<typeof result.current.refetchClaimableBatches>> | undefined;
+    await act(async () => {
+      refresh = await result.current.refetchClaimableBatches();
     });
+    expect(refresh?.change).toBe('none');
+    expect(refresh?.steps).toHaveLength(3);
   });
 
-  it('throws on a failed cursor read instead of treating the nominee as claimed', async () => {
-    const result = renderBatches();
-    const readError = new Error('execution reverted');
-    mockRefetch.mockResolvedValue({
-      data: [
-        { status: 'success', result: BigInt(9) },
-        { status: 'failure', error: readError },
-      ],
+  it('reports a concurrent change and rebuilds when someone else moved a cursor', async () => {
+    mockReadInputs.mockResolvedValueOnce(
+      inputs([
+        { target: A, cursor: 40, values: [0, 0, 5] },
+        { target: B, cursor: 40, values: [1, 0, 0] },
+      ]),
+    );
+    const { result } = await setup();
+    mockReadInputs.mockResolvedValueOnce(
+      inputs([
+        { target: A, cursor: 42, values: [5] },
+        { target: B, cursor: 40, values: [1, 0, 0] },
+      ]),
+    );
+
+    let refresh: Awaited<ReturnType<typeof result.current.refetchClaimableBatches>> | undefined;
+    await act(async () => {
+      refresh = await result.current.refetchClaimableBatches();
     });
-
-    const refresh = result.current.refetchClaimableBatches();
-
-    await expect(refresh).rejects.toThrow(
-      `Could not read the claim cursor of staking contract ${B}`,
-    );
-    await expect(refresh).rejects.toHaveProperty('cause', readError);
-  });
-
-  it('keeps showing cached cursors when a later cursor query fails', () => {
-    jest.spyOn(console, 'error').mockImplementation(() => undefined);
-    renderBatches();
-    mockCursorQuery(cursorReads(9, 9), new BaseError('RPC request failed.'));
-
-    const { result } = renderBatchesHook();
-
-    expect(result.current.claimableBatchesError).toBeNull();
-    expect(result.current.nomineesToClaimBatches).toEqual([[[100], [[A, B]]]]);
-  });
-
-  it('throws while the claim data is still loading instead of returning no batches', async () => {
-    const result = renderBatches({ epoch: null });
-
-    await expect(result.current.refetchClaimableBatches()).rejects.toThrow('still loading');
-    expect(mockRefetch).not.toHaveBeenCalled();
-  });
-
-  it('reports a cursor moved since the last refresh, and not again on the next one', async () => {
-    const result = renderBatches();
-    mockRefetch.mockResolvedValue({ data: cursorReads(10, 9) });
-
-    const first = await result.current.refetchClaimableBatches();
-    const second = await result.current.refetchClaimableBatches();
-
-    expect(first.change).toBe('concurrent');
-    expect(second.change).toBe('none');
-  });
-
-  it('reports moved cursors when there was nothing to compare against', async () => {
-    const result = renderBatches({ reads: null });
-    mockRefetch.mockResolvedValue({ data: cursorReads(9, 9) });
-
-    const refresh = await result.current.refetchClaimableBatches();
-
-    expect(refresh.change).toBe('concurrent');
-  });
-
-  it('does not count the cursors of a recorded own claim as moved', async () => {
-    const result = renderBatches();
-    act(() => recordClaim(result.current, [[100], [[A]]]));
-    mockRefetch.mockResolvedValue({ data: cursorReads(10, 9) });
-
-    const refresh = await result.current.refetchClaimableBatches();
-
-    // Not a concurrent claim, but the claimed nominee drops out, so the modal must restart.
-    expect(refresh.change).toBe('own-claims');
-    expect(refresh.batches).toEqual([[[100], [[B]]]]);
-  });
-
-  it('adds up own claims of one nominee across a multi-epoch backlog', async () => {
-    const result = renderBatches({ reads: cursorReads(9, 8) });
-    act(() => recordClaim(result.current, [[100], [[A, B]]]));
-    act(() => recordClaim(result.current, [[100], [[B]]]));
-    mockRefetch.mockResolvedValueOnce({ data: cursorReads(10, 10) });
-    mockRefetch.mockResolvedValueOnce({ data: cursorReads(10, 11) });
-
-    const ownClaimsOnly = await result.current.refetchClaimableBatches();
-    const someoneElseToo = await result.current.refetchClaimableBatches();
-
-    expect(ownClaimsOnly.change).toBe('own-claims');
-    expect(someoneElseToo.change).toBe('concurrent');
-  });
-
-  it.each([
-    ['epoch counter', () => jest.mocked(useEpochCounter)],
-    ['claim cursors', () => jest.mocked(useReadContracts)],
-    ['minimum staking weight', () => jest.mocked(useReadContract)],
-    ['previous epoch', () => jest.mocked(useEpochTokenomics)],
-    ['nominee weights', () => jest.mocked(useNomineesWeights)],
-  ])('exposes a failed %s read instead of showing everything claimed', (_, hook) => {
-    jest.spyOn(console, 'error').mockImplementation(() => undefined);
-    const readError = new BaseError('RPC request failed.');
-    const result = renderBatches();
-    hook().mockReturnValue({ data: undefined, isLoading: false, error: readError } as never);
-
-    const { result: failed } = renderBatchesHook();
-
-    expect(result.current.claimableBatchesError).toBeNull();
-    expect(failed.current.claimableBatchesError).toBe('RPC request failed.');
-    expect(failed.current.isLoadingClaimableBatches).toBe(false);
-    expect(console.error).toHaveBeenCalledWith(
-      'Could not read the claimable staking contracts',
-      readError,
-    );
-  });
-
-  it('treats a cursor below what own claims explain as a lagging read, not a claim', async () => {
-    const result = renderBatches();
-    act(() => recordClaim(result.current, [[100], [[A]]]));
-    // The RPC has not caught up with the own claim yet: A still reads 9.
-    mockRefetch.mockResolvedValue({ data: cursorReads(9, 9) });
-
-    // The list was built before the claim, so the first lagging read rebuilds it; the next one,
-    // with the claim already applied, changes nothing. Neither counts as someone else's claim.
-    const lagging = await act(() => result.current.refetchClaimableBatches());
-    const laggingAgain = await act(() => result.current.refetchClaimableBatches());
-    mockRefetch.mockResolvedValue({ data: cursorReads(10, 9) });
-    const caughtUp = await act(() => result.current.refetchClaimableBatches());
-
-    expect(lagging.change).toBe('own-claims');
-    expect(laggingAgain.change).toBe('none');
-    // Once the RPC catches up, the cursor A moved is still the own claim, not someone else's.
-    expect(caughtUp.change).toBe('own-claims');
-  });
-
-  it('does not offer an epoch an own claim took when the refresh read lags it', async () => {
-    const result = renderBatches({ reads: cursorReads(8, 9) });
-    act(() => recordClaim(result.current, [[100], [[A, B]]]));
-    act(() => recordClaim(result.current, [[100], [[A]]]));
-    // The RPC is a block behind the second claim: A still reads 9, though it was claimed to 10.
-    mockRefetch.mockResolvedValue({ data: cursorReads(9, 10) });
-
-    const refresh = await result.current.refetchClaimableBatches();
-
-    expect(refresh.change).toBe('own-claims');
-    expect(refresh.batches).toEqual([]);
-  });
-
-  it('forgets an own claim once a refresh reads it, and keeps one a lagging read missed', async () => {
-    const result = renderBatches();
-    act(() => recordClaim(result.current, [[100], [[A, B]]]));
-    mockRefetch.mockResolvedValue({ data: cursorReads(10, 9) });
-
-    await act(() => result.current.refetchClaimableBatches());
-
-    expect(store.getState().govern.ownClaimedThrough).toEqual({ [B]: 10 });
-  });
-
-  it('keeps the shown list as it is when a claim is recorded, until the cursors change', () => {
-    mockBatchReads({ reads: cursorReads(9, 8) });
-    const view = renderBatchesHook();
-    const before = view.result.current.nomineesToClaimBatches;
-    expect(before).toEqual([
-      [[100], [[A, B]]],
-      [[100], [[B]]],
+    expect(refresh?.change).toBe('concurrent');
+    expect(refresh?.steps[0].entries.map((e) => [e.target, e.fromEpoch])).toEqual([
+      [A, 42],
+      [B, 40],
     ]);
-
-    // The modal marks the batch claimed by its index; the list must not shrink under it.
-    act(() => recordClaim(view.result.current, [[100], [[A, B]]]));
-    view.rerender();
-    expect(view.result.current.nomineesToClaimBatches).toEqual(before);
-
-    // A new cursor read, even one that has not caught up yet, applies the recorded claim.
-    mockCursorQuery(cursorReads(9, 8));
-    view.rerender();
-    expect(view.result.current.nomineesToClaimBatches).toEqual([[[100], [[B]]]]);
-  });
-
-  it('rebuilds after a claim confirmed late, even when the refresh read lags it', async () => {
-    const reads = cursorReads(9, 9);
-    mockBatchReads({ reads });
-    const view = renderBatchesHook();
-    // Confirmed by the receipt poll or another modal: recorded, but this list was built before.
-    act(() => recordClaim(view.result.current, [[100], [[A]]]));
-    // The RPC is a block behind, and the query keeps the same data reference.
-    mockRefetch.mockResolvedValue({ data: reads });
-
-    const refresh = await act(() => view.result.current.refetchClaimableBatches());
-
-    expect(refresh.change).toBe('own-claims');
-    expect(refresh.batches).toEqual([[[100], [[B]]]]);
-    expect(view.result.current.nomineesToClaimBatches).toEqual([[[100], [[B]]]]);
-  });
-
-  it('does not show an epoch an own claim took when the cached read lags it', () => {
-    mockBatchReads({ reads: cursorReads(8, 9) });
-    const view = renderBatchesHook();
-    act(() => recordClaim(view.result.current, [[100], [[A, B]]]));
-    act(() => recordClaim(view.result.current, [[100], [[A]]]));
-    // The cache refills from an RPC a block behind the second claim.
-    mockCursorQuery(cursorReads(9, 10));
-
-    view.rerender();
-
-    expect(view.result.current.nomineesToClaimBatches).toEqual([]);
-  });
-
-  it('keeps a claim recorded in a closed modal out of the next one, on a lagging read', async () => {
-    mockBatchReads({ reads: cursorReads(9, 9) });
-    const closed = renderBatchesHook();
-    act(() => recordClaim(closed.result.current, [[100], [[A]]]));
-    closed.unmount();
-
-    const reopened = renderBatchesHook();
-    // The RPC has not caught up with the claim made in the closed modal.
-    mockRefetch.mockResolvedValue({ data: cursorReads(9, 9) });
-    const refresh = await act(() => reopened.result.current.refetchClaimableBatches());
-
-    expect(reopened.result.current.nomineesToClaimBatches).toEqual([[[100], [[B]]]]);
-    expect(refresh.batches).toEqual([[[100], [[B]]]]);
-    expect(refresh.change).toBe('none');
-  });
-
-  it('gives the failed weight read as the cause when a refresh finds the weight missing', async () => {
-    const result = renderBatches();
-    const readError = new Error('execution reverted');
-    jest.mocked(useNomineesWeights).mockReturnValue({
-      data: { [A]: { percentage: 5 } },
-      weightReadErrors: { [B]: readError },
-      error: null,
-    } as never);
-    jest.spyOn(console, 'error').mockImplementation(() => undefined);
-    const { result: partial } = renderBatchesHook();
-    mockRefetch.mockResolvedValue({ data: cursorReads(9, 9) });
-
-    await expect(partial.current.refetchClaimableBatches()).rejects.toHaveProperty(
-      'cause',
-      readError,
-    );
-    expect(result.current.claimableBatchesError).toBeNull();
-  });
-
-  it('gives the failed weight read as the cause of the logged missing-weight error', () => {
-    const spy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
-    const readError = new Error('execution reverted');
-    renderBatches();
-    jest.mocked(useNomineesWeights).mockReturnValue({
-      data: { [A]: { percentage: 5 } },
-      weightReadErrors: { [B]: readError },
-      error: null,
-    } as never);
-
-    renderBatchesHook();
-
-    expect(spy).toHaveBeenCalledWith(
-      'Could not read the claimable staking contracts',
-      expect.objectContaining({ cause: readError }),
+    // The shown plan follows the refresh.
+    await waitFor(() =>
+      expect(firstEpochs(result)).toEqual([
+        [A, 42],
+        [B, 40],
+      ]),
     );
   });
 
-  it('exposes one nominee whose weight read failed instead of crashing', () => {
-    jest.spyOn(console, 'error').mockImplementation(() => undefined);
-    const result = renderBatches();
-    jest.mocked(useNomineesWeights).mockReturnValue({
-      data: { [A]: { percentage: 5 } },
-      error: null,
-    } as never);
+  it('does not count a cursor moved by a recorded own claim as concurrent', async () => {
+    mockReadInputs.mockResolvedValueOnce(inputs([{ target: A, cursor: 40, values: [0, 0, 5] }]));
+    const { result } = await setup();
+    store.dispatch(recordOwnClaims({ [KA]: 41 }));
+    mockReadInputs.mockResolvedValueOnce(inputs([{ target: A, cursor: 41, values: [0, 5] }]));
 
-    const { result: partial } = renderBatchesHook();
-
-    expect(result.current.claimableBatchesError).toBeNull();
-    expect(partial.current.nomineesToClaimBatches).toEqual([]);
-    expect(partial.current.claimableBatchesError).toBe(
-      `Could not read the vote weight of staking contract ${B}`,
-    );
-  });
-
-  it('exposes a failed first cursor read instead of dropping the staking contract', () => {
-    jest.spyOn(console, 'error').mockImplementation(() => undefined);
-    const result = renderBatches({
-      reads: [
-        { status: 'success', result: BigInt(9) },
-        { status: 'failure', error: new Error() },
-      ],
+    let refresh: Awaited<ReturnType<typeof result.current.refetchClaimableBatches>> | undefined;
+    await act(async () => {
+      refresh = await result.current.refetchClaimableBatches();
     });
+    expect(refresh?.change).toBe('own-claims');
+    // Reached by the read, so the own claim is forgotten.
+    expect(store.getState().govern.ownClaimedThrough).toEqual({});
+  });
+
+  it('treats a read that lags an own claim as lagging, not as a claim, and keeps the claim', async () => {
+    mockReadInputs.mockResolvedValueOnce(inputs([{ target: A, cursor: 40, values: [0, 0, 5] }]));
+    const { result } = await setup();
+    store.dispatch(recordOwnClaims({ [KA]: 41 }));
+    mockReadInputs.mockResolvedValueOnce(inputs([{ target: A, cursor: 40, values: [0, 0, 5] }]));
+
+    let refresh: Awaited<ReturnType<typeof result.current.refetchClaimableBatches>> | undefined;
+    await act(async () => {
+      refresh = await result.current.refetchClaimableBatches();
+    });
+    expect(refresh?.change).toBe('own-claims');
+    expect(refresh?.steps[0].entries[0].fromEpoch).toBe(41);
+    expect(store.getState().govern.ownClaimedThrough).toEqual({ [KA]: 41 });
+  });
+
+  it('throws on a failed refresh instead of returning an empty plan', async () => {
+    mockReadInputs.mockResolvedValueOnce(inputs([{ target: A, cursor: 40, values: [5] }]));
+    const { result } = await setup();
+    mockReadInputs.mockRejectedValueOnce(new Error('RPC down'));
+
+    await expect(result.current.refetchClaimableBatches()).rejects.toThrow('RPC down');
+  });
+
+  it('reports the plan as empty only when nothing has an effect', async () => {
+    mockReadInputs.mockResolvedValue(inputs([{ target: A, cursor: 40, values: [0, 0, 0] }]));
+    const { result } = await setup();
 
     expect(result.current.nomineesToClaimBatches).toEqual([]);
-    expect(result.current.claimableBatchesError).toBe(
-      `Could not read the claim cursor of staking contract ${B}`,
-    );
+    expect(result.current.plan?.targets[0].status).toBe('no-effect');
+    expect(result.current.claimableBatchesError).toBeNull();
   });
 });

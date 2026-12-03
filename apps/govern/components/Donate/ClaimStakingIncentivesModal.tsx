@@ -1,14 +1,12 @@
-import { useMemo, useRef, useState } from 'react';
-import { Button, Collapse, Flex, Modal, Space, Spin, Steps, Table, Tag, Typography } from 'antd';
+import { useRef } from 'react';
+import { Button, Flex, Modal, Space, Spin, Typography } from 'antd';
 
-import {
-  formatWeiNumber,
-  notifyError,
-  notifySuccess,
-  notifyWarning,
-} from 'libs/util-functions/src';
+import { notifyError, notifySuccess, notifyWarning } from 'libs/util-functions/src';
 import { useAppSelector } from 'store/index';
-import { StakingContract } from 'types';
+import {
+  AVAILABILITY_POLL_MS,
+  useStakingClaimAvailability,
+} from 'hooks/useStakingClaimAvailability';
 import { useClaimableNomineesBatches } from 'hooks/useClaimableNomineeBatches';
 import {
   type ClaimButtonState,
@@ -16,15 +14,19 @@ import {
   stillPendingMessage,
   useClaimStakingIncentivesBatch,
 } from 'hooks/useClaimStakingIncentivesBatch';
+import type { ClaimPlan } from 'common-util/functions/historical-claim-plan';
+import type { StakingContract } from 'types';
 
+import { ClaimAvailabilityAlert, isClaimAvailable } from './ClaimAvailabilityAlert';
+import { NextStep, PlanSummary, PreparedClaimPanel, TargetsTable } from './ClaimPlanPreview';
+import { UnreadableClaimStateRecovery } from './UnreadableClaimStateRecovery';
+import { UnreadableWalletRecovery } from './UnreadableWalletRecovery';
+import { PendingWalletRecovery } from './PendingWalletRecovery';
 import { StakingIncentivesModalContainer } from './styles';
 
 const { Text } = Typography;
 
-const MODAL_WIDTH = 860;
-const TABLE_SCROLL_HEIGHT = 420;
-/** How long a claimed batch stays on screen before the next one is shown. */
-export const STEP_CHANGE_DELAY = 1000;
+const MODAL_WIDTH = 920;
 const FAILED_ON_CHAIN_HINT = 'Claim again to sign a new transaction.';
 
 const modalProps = {
@@ -34,52 +36,34 @@ const modalProps = {
   footer: null,
 } as const;
 
-const getSteps = (totalSteps: number) =>
-  Array.from({ length: totalSteps }, (_, index) => ({
-    title: `Batch ${index + 1}`,
-    description: `Claim staking incentives batch #${index + 1}`,
-  }));
-
-const columns = [
-  {
-    title: 'Staking contract',
-    dataIndex: 'metadata',
-    render: (metadata: StakingContract['metadata']) => <Text>{metadata?.name}</Text>,
-  },
-  {
-    title: 'Chain Id',
-    dataIndex: 'chainId',
-    width: 120,
-  },
-  {
-    title: "Next Week's Weight",
-    width: 200,
-    dataIndex: 'nextWeight',
-    render: (nextWeight: StakingContract['nextWeight']) => (
-      <Space size={2} direction="vertical">
-        <Text>{`${formatWeiNumber({
-          value: nextWeight?.percentage,
-          maximumFractionDigits: 3,
-        })}%`}</Text>
-        <Text type="secondary">{`${formatWeiNumber({
-          value: nextWeight?.value,
-          maximumFractionDigits: 3,
-        })} veOLAS`}</Text>
-      </Space>
-    ),
-  },
-];
-
 const isClaimFailure = ({ kind }: ClaimNotice) =>
-  kind === 'reverted-after-simulation' || kind === 'other';
+  kind === 'reverted-after-simulation' ||
+  kind === 'contract-reverted' ||
+  kind === 'rpc-unavailable' ||
+  kind === 'other';
 
 const notifyClaimNotice = (notice: ClaimNotice, batchNumber: number) => {
   switch (notice.kind) {
+    case 'unavailable':
+      notifyWarning('Claim held', notice.reason);
+      return;
     case 'wallet-rejected':
       notifyWarning('Claim cancelled in your wallet');
       return;
     case 'nothing-to-claim':
       notifyWarning('These incentives were already claimed. Nothing is left to claim.');
+      return;
+    case 'confirmation-required':
+      notifyWarning(
+        'The transaction changed before the wallet opened',
+        'Nothing was sent. Review the changes and confirm again.',
+      );
+      return;
+    case 'quote-changed':
+      notifyWarning(
+        'The simulation did not match the preview',
+        'Nothing was sent. The plan has been recalculated; review it and claim again.',
+      );
       return;
     case 'claims-changed':
       notifyWarning(
@@ -88,7 +72,19 @@ const notifyClaimNotice = (notice: ClaimNotice, batchNumber: number) => {
       );
       return;
     case 'reverted-after-simulation':
-      notifyError(`The claim for batch ${batchNumber} failed on-chain`, FAILED_ON_CHAIN_HINT);
+      notifyError(`Claim transaction ${batchNumber} failed on-chain`, FAILED_ON_CHAIN_HINT);
+      return;
+    case 'tracking-not-saved':
+      notifyWarning(
+        'Transaction sent but tracking could not be saved',
+        `Check your wallet for ${notice.hash} if you reload this page.`,
+      );
+      return;
+    case 'nonce-consumed':
+      notifyWarning(
+        'The earlier claim can no longer be included',
+        `No receipt was found for ${notice.hash}. The sender’s nonce has already been used.`,
+      );
       return;
     case 'still-pending':
       notifyWarning(
@@ -104,8 +100,17 @@ const notifyClaimNotice = (notice: ClaimNotice, batchNumber: number) => {
     case 'refresh-failed':
       notifyWarning('Could not refresh the claim list', notice.message);
       return;
+    case 'contract-reverted':
+      notifyError('The Dispenser rejected the claim', notice.message);
+      return;
+    case 'rpc-unavailable':
+      notifyError('Mainnet RPC request failed', notice.message);
+      return;
     case 'other':
-      notifyError(`Failed to claim staking incentives for batch ${batchNumber}`, notice.message);
+      notifyError(
+        `Failed to claim staking incentives (transaction ${batchNumber})`,
+        notice.message,
+      );
       return;
     default: {
       // A new kind must be handled above; until then it still reads as a failure.
@@ -120,103 +125,108 @@ type ClaimStakingIncentivesModalProps = {
 };
 
 export const ClaimStakingIncentivesModal = ({ onClose }: ClaimStakingIncentivesModalProps) => {
-  const [currentBatch, setCurrentBatch] = useState(0);
-  const [claimedBatches, setClaimedBatches] = useState<number[]>([]);
+  const { availability, checkNow, readCachedAvailability } = useStakingClaimAvailability({
+    pollIntervalMs: AVAILABILITY_POLL_MS,
+  });
+  const canClaim = isClaimAvailable(availability);
   const { stakingContracts } = useAppSelector((state) => state.govern);
-
   const {
-    nomineesToClaimBatches,
+    plan,
+    nomineesToClaimBatches: steps,
     claimableBatchesError,
-    getClaimedThrough,
     isLoadingClaimableBatches,
     clearClaimableBatches,
     refetchClaimableBatches,
   } = useClaimableNomineesBatches();
-  // A claim settles after its own render: a rebuild may have reset the batches meanwhile.
-  const latest = useRef({
-    currentBatch,
-    batchCount: nomineesToClaimBatches.length,
-  });
-  latest.current = { currentBatch, batchCount: nomineesToClaimBatches.length };
+  // Steps already confirmed while this modal is open, so the next one is numbered after them.
+  const confirmedCount = useRef(0);
 
   const {
-    claimIncentivesForBatch,
+    prepareClaimForStep,
+    confirmPreparedClaim,
+    discardPreparedClaim,
+    prepared,
     dismissPendingClaim,
     claimButtonState,
     pendingHash,
+    unreadableSnapshot,
     canDismissPendingClaim,
   } = useClaimStakingIncentivesBatch({
+    checkAvailability: checkNow,
+    readCachedAvailability,
     onSuccess: () => {
-      const { currentBatch: claimedBatch, batchCount } = latest.current;
-      setClaimedBatches((prev) => [...prev, claimedBatch]);
-      // Only move to next batch, if more batches are remaining.
-      if (claimedBatch < batchCount - 1) {
-        setTimeout(() => {
-          setCurrentBatch((prev) => prev + 1);
-        }, STEP_CHANGE_DELAY);
-      }
-      notifySuccess(`Staking incentives for batch ${claimedBatch + 1} claimed successfully`);
+      confirmedCount.current += 1;
+      notifySuccess(
+        `Claim transaction ${confirmedCount.current} confirmed`,
+        'Recalculating the plan from the new cursors.',
+      );
     },
     onNotice: (notice) => {
       if (isClaimFailure(notice)) console.error(notice);
       else console.warn(notice);
-      notifyClaimNotice(notice, latest.current.currentBatch + 1);
+      notifyClaimNotice(notice, confirmedCount.current + 1);
     },
     onReceiptLookupFailed: ({ hash }) =>
       notifyWarning(
         `Could not check claim transaction ${hash}`,
         'It may still be pending. Check your wallet or a block explorer.',
       ),
-    onLateReceipt: ({ hash, claimed }) => {
+    onLateReceipt: ({ hash, claimed, savedCursorsUnavailable }) => {
       if (claimed) {
-        notifySuccess(`Claim transaction ${hash} was confirmed.`);
+        const message = `Claim transaction ${hash} was confirmed.`;
+        if (savedCursorsUnavailable) {
+          notifySuccess(
+            message,
+            'Saved cursor advances are unavailable. Claim availability is being refreshed.',
+          );
+        } else {
+          notifySuccess(message);
+        }
       } else {
         notifyError(`Claim transaction ${hash} failed on-chain`, FAILED_ON_CHAIN_HINT);
       }
     },
     refetchClaimableBatches,
-    onBatchesRebuilt: () => {
-      setCurrentBatch(0);
-      setClaimedBatches([]);
-    },
-    getClaimedThrough,
+    // The plan always starts at its next transaction, so a rebuild needs no reset here.
+    onBatchesRebuilt: () => undefined,
   });
 
-  const nomineesForCurrentBatch = useMemo(() => {
-    const [, currentBatchNomineesSubArray] = nomineesToClaimBatches?.[currentBatch] ?? [];
-    if (!currentBatchNomineesSubArray) return [];
-    return currentBatchNomineesSubArray
-      .flat()
-      .map((nomineeAddress) =>
-        stakingContracts.find((nominee) => nominee.address === nomineeAddress),
-      )
-      .filter((nominee): nominee is StakingContract => nominee !== undefined);
-  }, [currentBatch, nomineesToClaimBatches, stakingContracts]);
-
   const handleClose = () => {
-    /* Clear claimable batches when the modal is closed, 
-    this will ensure every time the modal is opened again it has the latest content. */
+    // A prepared claim is dropped with the modal, so it can never be sent unseen.
+    discardPreparedClaim();
+    // Cleared on close, so a reopened modal reads fresh cursors and quotes.
     clearClaimableBatches();
     onClose();
   };
 
-  const handleClaimForBatch = () => claimIncentivesForBatch(nomineesToClaimBatches[currentBatch]);
-
-  const isCurrentBatchClaimed = claimedBatches.includes(currentBatch);
+  const nextStep = steps[0];
   return (
     <Modal {...modalProps} onCancel={handleClose}>
+      <ClaimAvailabilityAlert availability={availability} />
+      <UnreadableClaimStateRecovery />
+      {unreadableSnapshot != null && <UnreadableWalletRecovery snapshot={unreadableSnapshot} />}
       {(pendingHash || canDismissPendingClaim) && (
         <Space direction="vertical" size={4}>
-          {pendingHash && <Text type="warning">{stillPendingMessage(pendingHash)}</Text>}
+          {pendingHash && (
+            <>
+              <Text type="warning">{stillPendingMessage(pendingHash)}</Text>
+              <PendingWalletRecovery
+                key={pendingHash}
+                hash={pendingHash}
+                onSettled={async () => {
+                  discardPreparedClaim();
+                  await refetchClaimableBatches();
+                }}
+              />
+            </>
+          )}
           {canDismissPendingClaim && (
             <Space size={8}>
               <Text type="secondary">
-                {pendingHash
-                  ? 'Sped up or cancelled it in your wallet? Dismiss this once your wallet shows it settled.'
-                  : 'An earlier claim is still waiting for your wallet. Dismiss it if your wallet shows no open request.'}
+                Check your wallet for the earlier request before clearing it.
               </Text>
               <Button size="small" onClick={dismissPendingClaim}>
-                Dismiss
+                Clear unanswered request
               </Button>
             </Space>
           )}
@@ -224,18 +234,27 @@ export const ClaimStakingIncentivesModal = ({ onClose }: ClaimStakingIncentivesM
       )}
       {claimableBatchesError ? (
         <StakingIncentivesModalContainer $isEmpty>
-          <Text type="danger">{`Could not load the claimable staking contracts: ${claimableBatchesError}`}</Text>
+          <Text type="danger">{`Could not build the claim plan: ${claimableBatchesError}`}</Text>
         </StakingIncentivesModalContainer>
-      ) : nomineesToClaimBatches.length === 0 || isLoadingClaimableBatches ? (
-        <EmptyModalContent isLoadingClaimableBatches={isLoadingClaimableBatches} />
+      ) : isLoadingClaimableBatches || !plan ? (
+        <EmptyModalContent isLoadingClaimableBatches />
+      ) : prepared ? (
+        <PreparedClaimPanel
+          prepared={prepared}
+          contracts={stakingContracts}
+          isBusy={claimButtonState !== 'idle'}
+          canConfirm={canClaim}
+          onConfirm={confirmPreparedClaim}
+          onBack={discardPreparedClaim}
+        />
       ) : (
-        <ModalContent
-          nomineesToClaimBatches={nomineesToClaimBatches}
-          currentBatch={currentBatch}
-          isCurrentBatchClaimed={isCurrentBatchClaimed}
-          nomineesForCurrentBatch={nomineesForCurrentBatch}
+        <PlanContent
+          plan={plan}
+          nextStep={nextStep}
+          contracts={stakingContracts}
           claimButtonState={claimButtonState}
-          handleClaimForBatch={handleClaimForBatch}
+          canClaim={canClaim}
+          handleClaim={() => nextStep && prepareClaimForStep(nextStep)}
         />
       )}
     </Modal>
@@ -251,72 +270,53 @@ const EmptyModalContent = ({
     {isLoadingClaimableBatches && <Spin />}
     <Text style={{ fontSize: 18 }}>
       {isLoadingClaimableBatches
-        ? 'Calculating which staking contracts can be claimed!'
-        : 'All staking incentives were claimed this epoch.'}
+        ? 'Reading cursors and quoting every unprocessed epoch...'
+        : 'Nothing left to claim.'}
     </Text>
   </StakingIncentivesModalContainer>
 );
 
-type ModalContentProps = {
-  nomineesToClaimBatches: ReturnType<typeof useClaimableNomineesBatches>['nomineesToClaimBatches'];
-  currentBatch: number;
-  isCurrentBatchClaimed: boolean;
-  nomineesForCurrentBatch: StakingContract[];
+type PlanContentProps = {
+  plan: ClaimPlan;
+  nextStep: ClaimPlan['steps'][number] | undefined;
+  contracts: StakingContract[];
   claimButtonState: ClaimButtonState;
-  handleClaimForBatch: () => void;
+  canClaim: boolean;
+  handleClaim: () => void;
 };
 
-const ModalContent = ({
-  nomineesToClaimBatches,
-  currentBatch,
-  isCurrentBatchClaimed,
-  nomineesForCurrentBatch,
+const PlanContent = ({
+  plan,
+  nextStep,
+  contracts,
   claimButtonState,
-  handleClaimForBatch,
-}: ModalContentProps) => (
-  <StakingIncentivesModalContainer>
-    <Steps
-      size="small"
-      items={getSteps(nomineesToClaimBatches.length)}
-      current={currentBatch}
-      direction="vertical"
-    />
-
-    <Flex vertical gap={16} style={{ width: '100%', padding: '0 16px' }}>
-      {isCurrentBatchClaimed && (
-        <div>
-          <Tag color="success">Batch Claimed</Tag>
-        </div>
-      )}
-
-      <Collapse
-        items={[
-          {
-            key: '1',
-            label: "Staking Contracts' Details",
-            children: (
-              <Table
-                scroll={{ y: TABLE_SCROLL_HEIGHT }}
-                columns={columns}
-                dataSource={nomineesForCurrentBatch}
-                pagination={false}
-                rowKey="address"
-              />
-            ),
-          },
-        ]}
-      />
-
-      {!isCurrentBatchClaimed && (
+  canClaim,
+  handleClaim,
+}: PlanContentProps) => (
+  <Flex vertical gap={16} style={{ width: '100%' }}>
+    <PlanSummary plan={plan} />
+    <TargetsTable plan={plan} contracts={contracts} />
+    {nextStep ? (
+      <>
+        <NextStep step={nextStep} index={0} total={plan.steps.length} contracts={contracts} />
         <Button
           type="primary"
           size="large"
           loading={claimButtonState !== 'idle'}
-          onClick={handleClaimForBatch}
+          disabled={!canClaim}
+          onClick={handleClaim}
         >
-          {claimButtonState === 'preparing' ? 'Preparing claim...' : 'Claim Incentives'}
+          {claimButtonState === 'preparing'
+            ? 'Simulating the transaction...'
+            : 'Simulate the next transaction'}
         </Button>
-      )}
-    </Flex>
-  </StakingIncentivesModalContainer>
+      </>
+    ) : (
+      <Text style={{ fontSize: 16 }} data-testid={plan.isComplete ? 'nothing-to-claim' : undefined}>
+        {plan.isComplete
+          ? 'Nothing left to claim. No unprocessed epoch pays an incentive or returns an amount.'
+          : 'No verified claim is ready. Some epochs could not be quoted.'}
+      </Text>
+    )}
+  </Flex>
 );

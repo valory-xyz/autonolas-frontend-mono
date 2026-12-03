@@ -1,34 +1,82 @@
 import '@testing-library/jest-dom';
 import { act, render, screen } from '@testing-library/react';
-import type { Address } from 'viem';
+import type { Hex } from 'viem';
 
 import { notifyError, notifySuccess, notifyWarning } from 'libs/util-functions/src';
-import type { ClaimBatch } from 'common-util/functions/staking-incentives-claim';
+import {
+  buildClaimPlan,
+  type ClaimPlan,
+  type EpochEffect,
+  type TargetHistory,
+} from 'common-util/functions/historical-claim-plan';
+import type { StakingClaimAvailability } from 'hooks/useStakingClaimAvailability';
+import { nomineeKey } from 'common-util/functions/nominee-key';
 import {
   type ClaimNotice,
+  type PreparedClaim,
   useClaimStakingIncentivesBatch,
 } from 'hooks/useClaimStakingIncentivesBatch';
 
-import { ClaimStakingIncentivesModal, STEP_CHANGE_DELAY } from './ClaimStakingIncentivesModal';
+import { describeTargetPlan, formatEpochs } from './ClaimPlanPreview';
+import { ClaimStakingIncentivesModal } from './ClaimStakingIncentivesModal';
 
 jest.mock('libs/util-functions/src', () => ({
-  formatWeiNumber: () => '0',
+  formatWeiNumber: ({ value }: { value: string }) => String(Number(value)),
   notifyError: jest.fn(),
   notifySuccess: jest.fn(),
   notifyWarning: jest.fn(),
 }));
 jest.mock('store/index', () => ({
   useAppSelector: (selector: (state: unknown) => unknown) =>
-    selector({ govern: { stakingContracts: [] } }),
+    selector({
+      govern: {
+        stakingContracts: [
+          { address: `0x${'0'.repeat(24)}${'1'.repeat(40)}`, metadata: { name: 'Pool One' } },
+        ],
+      },
+    }),
 }));
 
-const batch = (n: number): ClaimBatch => [[100], [[`0x${n}` as Address]]];
-const BATCHES = [batch(1), batch(2), batch(3)];
-const mockBatches = { current: BATCHES };
+jest.mock('./PendingWalletRecovery', () => ({ PendingWalletRecovery: () => null }));
+jest.mock('./UnreadableWalletRecovery', () => ({ UnreadableWalletRecovery: () => null }));
+
+const T1 = `0x${'0'.repeat(24)}${'1'.repeat(40)}` as Hex;
+const T2 = `0x${'0'.repeat(24)}${'2'.repeat(40)}` as Hex;
+const E = BigInt(10) ** BigInt(18);
+const effects = (from: number, values: number[]): EpochEffect[] =>
+  values.map((v, i) => ({
+    epoch: from + i,
+    incentive: BigInt(v) * E,
+    returnAmount: BigInt(0),
+    zeroWeight: false,
+  }));
+const history = (overrides: Partial<TargetHistory> & Pick<TargetHistory, 'target'>) => ({
+  chainId: 100,
+  cursor: 40,
+  bound: 43,
+  removedEpoch: 0,
+  epochs: effects(40, [0, 0, 5]),
+  ...overrides,
+});
+const planOf = (histories: TargetHistory[]) =>
+  buildClaimPlan({ histories, maxNumClaimingEpochs: 1, maxNumStakingTargets: 10 });
+
+const mockPlan: { current: ClaimPlan | null } = { current: null };
 const mockLoadError: { current: string | null } = { current: null };
+const AVAILABLE = { status: 'available', observed: { seq: 1, blockNumber: 100n } } as const;
+const mockAvailability: { current: StakingClaimAvailability } = { current: AVAILABLE };
+jest.mock('hooks/useStakingClaimAvailability', () => ({
+  AVAILABILITY_POLL_MS: 15000,
+  useStakingClaimAvailability: () => ({
+    availability: mockAvailability.current,
+    checkNow: jest.fn(),
+    readCachedAvailability: jest.fn(),
+  }),
+}));
 jest.mock('hooks/useClaimableNomineeBatches', () => ({
   useClaimableNomineesBatches: () => ({
-    nomineesToClaimBatches: mockBatches.current,
+    plan: mockPlan.current,
+    nomineesToClaimBatches: mockPlan.current?.steps ?? [],
     claimableBatchesError: mockLoadError.current,
     getClaimedThrough: jest.fn(),
     isLoadingClaimableBatches: false,
@@ -42,113 +90,234 @@ jest.mock('hooks/useClaimStakingIncentivesBatch', () => ({
 }));
 
 type ClaimProps = Parameters<typeof useClaimStakingIncentivesBatch>[0];
-
 type ClaimState = ReturnType<typeof useClaimStakingIncentivesBatch>;
 const HASH = '0xabc';
+const CLAIM_BUTTON = /Simulate the next transaction/;
 
 const renderModal = (claimState: Partial<ClaimState> = {}) => {
   const renders: ClaimProps[] = [];
+  const prepareClaimForStep = jest.fn();
+  const confirmPreparedClaim = jest.fn();
+  const discardPreparedClaim = jest.fn();
   jest.mocked(useClaimStakingIncentivesBatch).mockImplementation((props) => {
     renders.push(props);
     return {
-      claimIncentivesForBatch: jest.fn(),
+      prepareClaimForStep,
+      confirmPreparedClaim,
+      discardPreparedClaim,
+      prepared: null,
       dismissPendingClaim: jest.fn(),
       claimButtonState: 'idle',
       pendingHash: undefined,
+      unreadableSnapshot: null,
       canDismissPendingClaim: false,
       ...claimState,
     };
   });
-  const view = render(<ClaimStakingIncentivesModal onClose={jest.fn()} />);
-  const rerender = () => view.rerender(<ClaimStakingIncentivesModal onClose={jest.fn()} />);
+  const onClose = jest.fn();
+  render(<ClaimStakingIncentivesModal onClose={onClose} />);
   const latestProps = () => renders[renders.length - 1];
-  const claimBatch = () => {
-    act(() => latestProps().onSuccess());
-    act(() => jest.advanceTimersByTime(STEP_CHANGE_DELAY));
-  };
-  return { latestProps, claimBatch, rerender };
+  return { latestProps, prepareClaimForStep, confirmPreparedClaim, discardPreparedClaim, onClose };
 };
 
-describe('<ClaimStakingIncentivesModal />', () => {
-  beforeEach(() => {
-    jest.useFakeTimers();
-    jest.clearAllMocks();
-    mockBatches.current = BATCHES;
-    mockLoadError.current = null;
-    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+beforeEach(() => {
+  jest.clearAllMocks();
+  mockPlan.current = planOf([history({ target: T1 })]);
+  mockLoadError.current = null;
+  mockAvailability.current = AVAILABLE;
+  jest.spyOn(console, 'error').mockImplementation(() => undefined);
+});
+afterEach(() => jest.restoreAllMocks());
+
+describe('<ClaimStakingIncentivesModal /> plan preview', () => {
+  it('previews incentives, returns, required transactions and fees', () => {
+    renderModal();
+
+    expect(screen.getByText('Expected staking incentives')).toBeInTheDocument();
+    expect(screen.getAllByText('5 OLAS').length).toBeGreaterThan(0);
+    expect(
+      screen.getByText(/^3 \(each processes up to 1 epoch per staking contract/),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Gas only/)).toBeInTheDocument();
   });
-  afterEach(() => jest.useRealTimers());
 
-  it('records a claim that settles after a rebuild against the batch shown now', () => {
-    const { latestProps, claimBatch } = renderModal();
-    claimBatch();
-    claimBatch();
-    // The claim for batch 3 starts here; its callbacks close over this render.
-    const propsWhenClaimStarted = latestProps();
+  it('shows the next transaction as a cursor advance and explains why it is needed', () => {
+    renderModal();
 
-    act(() => propsWhenClaimStarted.onBatchesRebuilt());
-    act(() => propsWhenClaimStarted.onSuccess());
+    expect(screen.getByText('Next: transaction 1 of 3')).toBeInTheDocument();
+    expect(screen.getByText('Cursor advance only')).toBeInTheDocument();
+    expect(
+      screen.getByText(/Epochs 40–41 have no effect but must be processed to reach epoch 42/),
+    ).toBeInTheDocument();
+  });
 
-    expect(notifySuccess).toHaveBeenLastCalledWith(
-      'Staking incentives for batch 1 claimed successfully',
+  it('prepares the first step of the plan, without sending it', () => {
+    const { prepareClaimForStep, confirmPreparedClaim } = renderModal();
+    act(() => screen.getByRole('button', { name: CLAIM_BUTTON }).click());
+    expect(prepareClaimForStep).toHaveBeenCalledWith(mockPlan.current?.steps[0]);
+    expect(confirmPreparedClaim).not.toHaveBeenCalled();
+  });
+
+  it('explains an unverified pause read and disables simulation', () => {
+    mockAvailability.current = {
+      status: 'unverified',
+      reason: 'The pause state could not be read.',
+      observed: { seq: 1 },
+    };
+    renderModal();
+    expect(screen.getByText('Unable to verify availability')).toBeInTheDocument();
+    expect(screen.getByText('The pause state could not be read.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: CLAIM_BUTTON })).toBeDisabled();
+  });
+
+  it('includes withheld credit in the returns it previews', () => {
+    mockPlan.current = buildClaimPlan({
+      histories: [history({ target: T1 })],
+      maxNumClaimingEpochs: 1,
+      maxNumStakingTargets: 10,
+      withheldByChain: { 100: BigInt(2) * E },
+    });
+    renderModal();
+    expect(screen.getByText(/incl\. 2 OLAS of withheld credit/)).toBeInTheDocument();
+  });
+
+  it('labels an unverified plan', () => {
+    mockPlan.current = planOf([
+      history({ target: T1, bound: 45, incompleteReason: 'Quoted 3 of 5 epochs.' }),
+    ]);
+    renderModal();
+    expect(screen.getByTestId('plan-unverified')).toBeInTheDocument();
+    expect(screen.getAllByText('Unverified').length).toBeGreaterThan(0);
+    expect(screen.queryByTestId('nothing-to-claim')).toBeNull();
+    expect(
+      screen.getByText('No verified claim is ready. Some epochs could not be quoted.'),
+    ).toBeInTheDocument();
+  });
+
+  it('says nothing is left when no epoch has an effect, without a claim button', () => {
+    mockPlan.current = planOf([history({ target: T2, epochs: effects(40, [0, 0, 0]) })]);
+    renderModal();
+    expect(screen.getByTestId('nothing-to-claim')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: CLAIM_BUTTON })).toBeNull();
+  });
+
+  it('shows a failed load as an error, not as nothing to claim', () => {
+    mockLoadError.current = 'RPC down';
+    renderModal();
+    expect(screen.getByText('Could not build the claim plan: RPC down')).toBeInTheDocument();
+    expect(screen.queryByTestId('nothing-to-claim')).toBeNull();
+    expect(screen.queryByRole('button', { name: CLAIM_BUTTON })).toBeNull();
+  });
+});
+
+describe('<ClaimStakingIncentivesModal /> prepared claim', () => {
+  const summary = {
+    batch: [[100], [[T1]]] as [number[], Hex[][]],
+    numClaimedEpochs: 1,
+    entries: [
+      {
+        target: T1,
+        chainId: 100,
+        fromEpoch: 42,
+        toEpoch: 43,
+        incentive: BigInt(5) * E,
+        returnAmount: E,
+      },
+    ],
+    withheldReturns: [{ chainId: 100, amount: E }],
+    value: BigInt(3) * BigInt(10) ** BigInt(15),
+    gas: BigInt(210_000),
+    maxGasCost: BigInt(4) * BigInt(10) ** BigInt(15),
+  };
+  const preparedClaim = (differences: PreparedClaim['differences'] = []): PreparedClaim => ({
+    step: mockPlan.current?.steps[2] as PreparedClaim['step'],
+    summary,
+    differences,
+    reviewedAgainst: differences.length ? 'previous-preparation' : 'plan',
+  });
+
+  it('shows the prepared ETH, gas and returns before the wallet opens', () => {
+    renderModal({ prepared: preparedClaim() });
+    expect(screen.getByTestId('prepared-claim')).toBeInTheDocument();
+    expect(screen.getByText('0.003 ETH')).toBeInTheDocument();
+    expect(screen.getByText('210000 gas, up to 0.004 ETH')).toBeInTheDocument();
+    expect(
+      screen.getByText(/2 OLAS \(incl\. withheld credit: 1 OLAS on chain 100\)/),
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId('prepared-differences')).toBeNull();
+  });
+
+  it('confirms or goes back on request', () => {
+    const { confirmPreparedClaim, discardPreparedClaim } = renderModal({
+      prepared: preparedClaim(),
+    });
+    act(() => screen.getByRole('button', { name: 'Confirm and open wallet' }).click());
+    expect(confirmPreparedClaim).toHaveBeenCalledTimes(1);
+    act(() => screen.getByRole('button', { name: 'Back to the plan' }).click());
+    expect(discardPreparedClaim).toHaveBeenCalledTimes(1);
+  });
+
+  it('names every change and asks for a renewed confirmation', () => {
+    renderModal({
+      prepared: preparedClaim([
+        { kind: 'epochs', key: nomineeKey(100, T1), before: [41, 42], after: [42, 43] },
+        { kind: 'value', before: BigInt(1), after: BigInt(2) },
+      ]),
+    });
+    expect(screen.getByTestId('prepared-differences')).toHaveTextContent(
+      'This transaction changed since you confirmed it',
     );
-    expect(screen.getByText('Batch Claimed')).toBeInTheDocument();
+    expect(screen.getByText('Pool One (chain 100): epoch 41 → epoch 42.')).toBeInTheDocument();
+    expect(
+      screen.getByText(/ETH attached: 0\.000000000000000001 ETH → 0\.000000000000000002 ETH\./),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'Confirm the changed transaction' }),
+    ).toBeInTheDocument();
   });
 
-  it('names the batch shown now when a claim fails after a rebuild', () => {
-    const { latestProps, claimBatch } = renderModal();
-    claimBatch();
-    claimBatch();
-    const propsWhenClaimStarted = latestProps();
-
-    act(() => propsWhenClaimStarted.onBatchesRebuilt());
-    act(() => propsWhenClaimStarted.onNotice({ kind: 'other', message: 'x' }));
-
-    expect(notifyError).toHaveBeenLastCalledWith(
-      'Failed to claim staking incentives for batch 1',
-      'x',
-    );
+  it('says when the fee could not be estimated', () => {
+    renderModal({ prepared: { ...preparedClaim(), summary: { ...summary, maxGasCost: null } } });
+    expect(screen.getByText('210000 gas (fee could not be estimated)')).toBeInTheDocument();
   });
 
-  it('clears the claimed marks on a rebuild so the rebuilt first batch can be claimed', () => {
-    const { latestProps } = renderModal();
-    act(() => latestProps().onSuccess());
-    expect(screen.getByText('Batch Claimed')).toBeInTheDocument();
-
-    act(() => latestProps().onBatchesRebuilt());
-
-    expect(screen.queryByText('Batch Claimed')).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Claim Incentives' })).toBeInTheDocument();
+  it('drops the prepared claim when the modal closes', () => {
+    const { discardPreparedClaim, onClose } = renderModal({ prepared: preparedClaim() });
+    act(() => screen.getByRole('button', { name: 'Close' }).click());
+    expect(discardPreparedClaim).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
+});
 
-  it('does not advance past the last batch when a rebuild shrank the list', () => {
-    const { latestProps, claimBatch, rerender } = renderModal();
-    claimBatch();
-    const propsWhenClaimStarted = latestProps();
-
-    mockBatches.current = [batch(4)];
-    rerender();
-    act(() => propsWhenClaimStarted.onBatchesRebuilt());
-    act(() => propsWhenClaimStarted.onSuccess());
-    act(() => jest.advanceTimersByTime(STEP_CHANGE_DELAY));
-
-    expect(screen.getByText('Batch Claimed')).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Claim Incentives' })).not.toBeInTheDocument();
-  });
-
+describe('<ClaimStakingIncentivesModal /> notices and pending claims', () => {
   it.each<[ClaimNotice, typeof notifyError, string[]]>([
     [
       { kind: 'reverted-after-simulation' },
       notifyError,
-      ['The claim for batch 2 failed on-chain', 'Claim again to sign a new transaction.'],
+      ['Claim transaction 1 failed on-chain', 'Claim again to sign a new transaction.'],
     ],
     [
       { kind: 'other', message: 'Paused()' },
       notifyError,
-      ['Failed to claim staking incentives for batch 2', 'Paused()'],
+      ['Failed to claim staking incentives (transaction 1)', 'Paused()'],
     ],
-    // Not failures: cancelled, nothing changed hands, the claim may still mine, or it was not sent.
     [{ kind: 'wallet-rejected' }, notifyWarning, ['Claim cancelled in your wallet']],
+    [
+      { kind: 'confirmation-required' },
+      notifyWarning,
+      [
+        'The transaction changed before the wallet opened',
+        'Nothing was sent. Review the changes and confirm again.',
+      ],
+    ],
+    [
+      { kind: 'quote-changed' },
+      notifyWarning,
+      [
+        'The simulation did not match the preview',
+        'Nothing was sent. The plan has been recalculated; review it and claim again.',
+      ],
+    ],
     [
       { kind: 'nothing-to-claim' },
       notifyWarning,
@@ -168,14 +337,6 @@ describe('<ClaimStakingIncentivesModal />', () => {
       ['Claim not confirmed yet', `pending: ${HASH}`],
     ],
     [
-      { kind: 'still-pending', hash: HASH, timedOut: false },
-      notifyWarning,
-      [
-        'Claim not confirmed yet',
-        `Could not confirm transaction ${HASH}. Check your wallet before claiming again.`,
-      ],
-    ],
-    [
       { kind: 'already-in-flight', message: 'in flight' },
       notifyWarning,
       ['A claim is already in progress', 'in flight'],
@@ -185,131 +346,85 @@ describe('<ClaimStakingIncentivesModal />', () => {
       notifyWarning,
       ['Could not refresh the claim list', 'rate limited'],
     ],
-  ])(
-    'shows the %o notice with its own message, and logs it by kind',
-    (notice, notifier, expectedArgs) => {
-      const errorLog = jest.spyOn(console, 'error').mockImplementation(() => undefined);
-      const warnLog = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
-      const { latestProps, claimBatch } = renderModal();
-      claimBatch();
-
-      act(() => latestProps().onNotice(notice));
-
-      const isFailure = notifier === notifyError;
-      expect(notifier).toHaveBeenCalledTimes(1);
-      expect(notifyError).toHaveBeenCalledTimes(isFailure ? 1 : 0);
-      expect(notifier).toHaveBeenCalledWith(...expectedArgs);
-      expect([errorLog.mock.calls, warnLog.mock.calls]).toEqual(
-        isFailure ? [[[notice]], []] : [[], [[notice]]],
-      );
-      errorLog.mockRestore();
-      warnLog.mockRestore();
-    },
-  );
-
-  it('shows a failed first load as an error, not as everything claimed', () => {
-    mockBatches.current = [];
-    mockLoadError.current = 'Could not read the claim cursor of staking contract 0x1';
-
-    renderModal();
-
-    expect(
-      screen.getByText(
-        'Could not load the claimable staking contracts: Could not read the claim cursor of staking contract 0x1',
-      ),
-    ).toBeInTheDocument();
-    expect(screen.queryByText('All staking incentives were claimed this epoch.')).toBeNull();
+  ])('shows the %o notice with its own message', (notice, notifier, expectedArgs) => {
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const { latestProps } = renderModal();
+    act(() => latestProps().onNotice(notice));
+    expect(notifier).toHaveBeenCalledWith(...expectedArgs);
   });
 
-  it('shows a read error in place of an already loaded list, so no claim starts from it', () => {
-    mockLoadError.current = 'Could not read the vote weight of staking contract 0x1';
-
-    renderModal();
-
-    expect(
-      screen.getByText(
-        'Could not load the claimable staking contracts: Could not read the vote weight of staking contract 0x1',
-      ),
-    ).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Claim Incentives' })).toBeNull();
+  it('numbers the next transaction after the ones confirmed in this modal', () => {
+    const { latestProps } = renderModal();
+    act(() => latestProps().onSuccess());
+    expect(notifySuccess).toHaveBeenCalledWith(
+      'Claim transaction 1 confirmed',
+      'Recalculating the plan from the new cursors.',
+    );
+    act(() => latestProps().onNotice({ kind: 'reverted-after-simulation' }));
+    expect(notifyError).toHaveBeenCalledWith(
+      'Claim transaction 2 failed on-chain',
+      'Claim again to sign a new transaction.',
+    );
   });
 
-  it('warns about a claim still being awaited, without offering a dismissal', () => {
-    renderModal({ pendingHash: HASH, claimButtonState: 'pending' });
-
-    expect(screen.getByText(`pending: ${HASH}`)).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Dismiss' })).toBeNull();
-  });
-
-  it('lets the user dismiss a claim whose wait ended without a receipt', () => {
+  it('warns about a pending hash and offers to clear only an unanswered wallet request', () => {
     const dismissPendingClaim = jest.fn();
-    renderModal({
-      pendingHash: HASH,
-      canDismissPendingClaim: true,
-      dismissPendingClaim,
-    });
-
+    renderModal({ pendingHash: HASH });
     expect(screen.getByText(`pending: ${HASH}`)).toBeInTheDocument();
-    act(() => screen.getByRole('button', { name: 'Dismiss' }).click());
+    expect(screen.queryByRole('button', { name: 'Clear unanswered request' })).toBeNull();
 
+    renderModal({ canDismissPendingClaim: true, dismissPendingClaim });
+    act(() => screen.getByRole('button', { name: 'Clear unanswered request' }).click());
     expect(dismissPendingClaim).toHaveBeenCalledTimes(1);
   });
 
-  it('says the claim is being prepared while it is', () => {
+  it('says the transaction is being simulated while it is', () => {
     renderModal({ claimButtonState: 'preparing' });
-
-    const button = screen.getByRole('button', { name: /Preparing claim/ });
-    expect(button).toHaveClass('ant-btn-loading');
-  });
-
-  it('leaves the claim button clickable when no claim is in flight', () => {
-    renderModal({ claimButtonState: 'idle' });
-
-    const button = screen.getByRole('button', { name: /Claim Incentives/ });
-    expect(button).not.toHaveClass('ant-btn-loading');
+    expect(screen.getByRole('button', { name: /Simulating the transaction/ })).toHaveClass(
+      'ant-btn-loading',
+    );
   });
 
   it('keeps the claim button loading while a sent claim is awaited', () => {
     renderModal({ claimButtonState: 'pending' });
-
-    const button = screen.getByRole('button', { name: /Claim Incentives/ });
-    expect(button).toHaveClass('ant-btn-loading');
+    expect(screen.getByRole('button', { name: CLAIM_BUTTON })).toHaveClass('ant-btn-loading');
   });
 
-  it('lets the user dismiss an earlier claim whose wallet request was never answered', () => {
-    const dismissPendingClaim = jest.fn();
-    renderModal({ canDismissPendingClaim: true, dismissPendingClaim });
-
-    expect(screen.getByText(/still waiting for your wallet/)).toBeInTheDocument();
-    act(() => screen.getByRole('button', { name: 'Dismiss' }).click());
-
-    expect(dismissPendingClaim).toHaveBeenCalledTimes(1);
-  });
-
-  it.each<[boolean, typeof notifyError, unknown[]]>([
-    [true, notifySuccess, [`Claim transaction ${HASH} was confirmed.`]],
-    [
-      false,
-      notifyError,
-      [`Claim transaction ${HASH} failed on-chain`, 'Claim again to sign a new transaction.'],
-    ],
-  ])('reports a late receipt (claimed: %s) by its hash', (claimed, notifier, expectedArgs) => {
+  it('reports a late receipt by its hash', () => {
     const { latestProps } = renderModal();
-
-    act(() => latestProps().onLateReceipt({ hash: HASH, claimed }));
-
-    expect(notifier).toHaveBeenCalledWith(...expectedArgs);
-  });
-
-  it('warns that a failed receipt lookup leaves the claim pending, not failed', () => {
-    const { latestProps } = renderModal();
-
-    act(() => latestProps().onReceiptLookupFailed({ hash: HASH }));
-
-    expect(notifyWarning).toHaveBeenCalledWith(
-      `Could not check claim transaction ${HASH}`,
-      'It may still be pending. Check your wallet or a block explorer.',
+    act(() => latestProps().onLateReceipt({ hash: HASH, claimed: false }));
+    expect(notifyError).toHaveBeenCalledWith(
+      `Claim transaction ${HASH} failed on-chain`,
+      'Claim again to sign a new transaction.',
     );
-    expect(notifyError).not.toHaveBeenCalled();
+  });
+});
+
+describe('describeTargetPlan', () => {
+  it('explains the cursor advances needed to reach later value', () => {
+    const [target] = planOf([history({ target: T1 })]).targets;
+    expect(describeTargetPlan(target, 1)).toBe(
+      'Cursor at epoch 40. Epochs 40–41 have no effect but must be processed to reach epoch 42. 3 transactions of up to 1 epoch.',
+    );
+  });
+
+  it('names the removal bound of a removed nominee', () => {
+    const [target] = planOf([
+      history({ target: T1, cursor: 38, bound: 40, removedEpoch: 40, epochs: effects(38, [0, 4]) }),
+    ]).targets;
+    expect(describeTargetPlan(target, 1)).toContain(
+      'Removed in epoch 40; claimable up to epoch 39.',
+    );
+  });
+
+  it('explains why a wholly zero-effect range is skipped', () => {
+    const [target] = planOf([history({ target: T1, epochs: effects(40, [0, 0, 0]) })]).targets;
+    expect(describeTargetPlan(target, 1)).toBe(
+      'Skipped: epochs 40–42 pay nothing and return nothing.',
+    );
+  });
+
+  it('formats epoch lists as ranges', () => {
+    expect(formatEpochs([40, 41, 43, 45, 46, 47])).toBe('40–41, 43, 45–47');
   });
 });
