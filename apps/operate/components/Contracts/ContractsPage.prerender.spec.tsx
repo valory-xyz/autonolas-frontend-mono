@@ -1,6 +1,10 @@
 import '@testing-library/jest-dom';
 import { fireEvent, render, screen } from '@testing-library/react';
-import { STAKING_CONTRACT_DETAILS, sanitizeAvailableOn } from 'common-util/constants/contracts';
+import {
+  STAKING_CONTRACT_DETAILS,
+  sanitizeAvailableOn,
+  toNomineeKey,
+} from 'common-util/constants/contracts';
 import { StakingContract } from 'types';
 
 import { ContractsPage } from './index';
@@ -122,7 +126,7 @@ describe('ContractsPage snapshot fallback once the client settles', () => {
 // Rows built the way both fetchers build them: `availableOn` comes from STAKING_CONTRACT_DETAILS.
 describe('ContractsPage retired and current Pearl contracts', () => {
   const row = (name: string, address: string, chainId: number): StakingContract => {
-    const key = `0x000000000000000000000000${address.slice(2).toLowerCase()}` as const;
+    const key = toNomineeKey(address);
     return {
       ...SNAPSHOT[0],
       key,

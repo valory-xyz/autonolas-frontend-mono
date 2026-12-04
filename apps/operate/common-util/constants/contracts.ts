@@ -12,28 +12,8 @@ export type StakingContractDetailsInfo = {
 };
 
 export const STAKING_CONTRACT_DETAILS: Record<Address, StakingContractDetailsInfo> = {
-  // Optimus Alpha IV
-  '0x0000000000000000000000006891cf116f9a3bdbd1e89413118ef81f69d298c3': {
-    availableOn: ['pearl'],
-  },
   // Optimus Alpha (optimism)
   '0x00000000000000000000000088996bbde7f982d93214881756840ce2c77c4992': {
-    availableOn: ['pearl'],
-  },
-  // Optimus Alpha III
-  '0x0000000000000000000000000f69f35652b1acdbd769049334f1ac580927e139': {
-    availableOn: ['pearl'],
-  },
-  // Optimus Alpha (mode)
-  '0x0000000000000000000000005fc25f50e96857373c64dc0edb1abcbed4587e91': {
-    availableOn: ['pearl'],
-  },
-  // Modius Alpha
-  '0x000000000000000000000000534c0a05b6d4d28d5f3630d6d74857b253cf8332': {
-    availableOn: ['pearl'],
-  },
-  // Optimus Alpha II
-  '0x000000000000000000000000bca056952d2a7a8dd4a002079219807cfdf9fd29': {
     availableOn: ['pearl'],
   },
   // MemeBase Alpha II
@@ -68,64 +48,12 @@ export const STAKING_CONTRACT_DETAILS: Record<Address, StakingContractDetailsInf
   '0x0000000000000000000000002585e63df7bd9de8e058884d496658a030b5c6ce': {
     availableOn: ['pearl'],
   },
-  // Agents.fun 2
-  '0x00000000000000000000000026fa75ef9ccaa60e58260226a71e9d07564c01bf': {
-    availableOn: ['pearl'],
-  },
-  // Agents.fun 3
-  '0x0000000000000000000000004d4233ebf0473ca8f34d105a6256a2389176f0ce': {
-    availableOn: ['pearl'],
-  },
-  // Pearl Beta Mech MarketPlace I
-  '0x000000000000000000000000ab10188207ea030555f53c8a84339a92f473aa5e': {
-    availableOn: ['pearl'],
-  },
-  // Pearl Beta Mech MarketPlace II
-  '0x0000000000000000000000008d7be092d154b01d404f1accfa22cef98c613b5d': {
-    availableOn: ['pearl'],
-  },
-  // Pearl Beta Mech MarketPlace III
-  '0x0000000000000000000000009d00a0551f20979080d3762005c9b74d7aa77b85': {
-    availableOn: ['pearl'],
-  },
-  // Pearl Beta Mech MarketPlace IV
-  '0x000000000000000000000000e2f80659db1069f3b6a08af1a62064190c119543': {
-    availableOn: ['pearl'],
-  },
-  // Pearl Beta Mech MarketPlace V
-  '0x000000000000000000000000536d04dbd9a2310152a0d2d8d18dadfca8bb26b0': {
-    availableOn: ['pearl'],
-  },
-  // Pearl Beta Mech MarketPlace VI
-  '0x000000000000000000000000ac3ed39d18d9c951bd2e7f0024114849c0a25295': {
-    availableOn: ['pearl'],
-  },
-  // Pearl Beta Mech MarketPlace VII
-  '0x000000000000000000000000b2303f9913f11131a74f4b05099ced2043cc72c4': {
-    availableOn: ['pearl'],
-  },
-  // Pearl Beta Mech MarketPlace VIII
-  '0x00000000000000000000000012bdd401ac300482f4017c64c6c930ee40424c08': {
-    availableOn: ['pearl'],
-  },
   // Pett.AI Agent Staking Contract
   '0x000000000000000000000000fa0ca3935758cb81d35a8f1395b9eb5a596ce301': {
     availableOn: ['pearl'],
   },
   // Pett.AI Agent Staking Contract 2
   '0x00000000000000000000000000d544c10bdc0e9b0a71ceaf52c1342bb8f21c1d': {
-    availableOn: ['pearl'],
-  },
-  // Polymarket Beta - I
-  '0x0000000000000000000000009f1936f6afb5eaaa2220032cf5e265f2cc9511cc': {
-    availableOn: ['pearl'],
-  },
-  // Polymarket Beta - II
-  '0x00000000000000000000000022d58680f643333f93205b956a4aa1dc203a16ad': {
-    availableOn: ['pearl'],
-  },
-  // Polymarket Alpha - III
-  '0x0000000000000000000000008887c2852986e7cbac99b6065ffe53074a6bcc26': {
     availableOn: ['pearl'],
   },
   // Quickstart Beta - Expert 5
@@ -213,6 +141,10 @@ export const STAKING_CONTRACT_DETAILS: Record<Address, StakingContractDetailsInf
     availableOn: ['pearl'],
   },
 };
+
+/** The bytes32 nominee key for a staking contract address, as used in STAKING_CONTRACT_DETAILS. */
+export const toNomineeKey = (address: string): Address =>
+  `0x000000000000000000000000${address.slice(2).toLowerCase()}`;
 
 /**
  * Staking contracts to display on the contracts page even though they are not

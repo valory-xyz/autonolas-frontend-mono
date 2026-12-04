@@ -1,36 +1,72 @@
-import { STAKING_CONTRACT_DETAILS, sanitizeAvailableOn } from './contracts';
+import { STAKING_CONTRACT_DETAILS, sanitizeAvailableOn, toNomineeKey } from './contracts';
 
-const toNominee = (address: string) =>
-  `0x000000000000000000000000${address.slice(2).toLowerCase()}` as keyof typeof STAKING_CONTRACT_DETAILS;
-
-// Both fetchers (ISR and client) derive `availableOn` this way; null means "Not available".
 const availableOnFor = (address: string) =>
-  sanitizeAvailableOn(STAKING_CONTRACT_DETAILS[toNominee(address)]?.availableOn);
+  sanitizeAvailableOn(STAKING_CONTRACT_DETAILS[toNomineeKey(address)]?.availableOn);
 
-// Programs Pearl no longer stakes on (olas-operate-middleware `RETIRED_STAKING_PROGRAMS`).
-const RETIRED = {
-  'Omenstrat I': '0x1E215da0541B4a77a66e21F17413A877B84Ab129',
-  'Omenstrat II': '0xC2BbfC0d2F5a341DcdCc9f3B78FAF7B04f0244ff',
-  'Omenstrat III': '0xABD4f159a088E7f18FEE8241cF9367f1d746780f',
-  'Omenstrat IV': '0xc9940B9dACA9FDf1B0cD6dE8e3D25ddDC8C9fd0D',
-  'Omenstrat V': '0x93aAA7155942700cad74c250263fB2D0c6F72B27',
-  'Omenstrat VI': '0xB7ab6F7e6993Df1f0c6A9B177B169Faf4b0C9CCa',
-  'Omenstrat VII': '0xB801FD1728Eef27418FE03720b1FF3E769F35152',
-  'Polystrat I': '0x35C9C87a8caD9B7fd9d367Eb4Fd287365688E000',
-  'Polystrat II': '0xD7F69649691039E86F15153c7BD567aA0049d122',
-  'Polystrat III': '0x7dbF10769CA7528ec9aA440b668C716Caf08e7EA',
-  'Polystrat IV': '0xb7D3Bad3a08889838096b4B583fA6785c614d0a5',
-  'Polystrat V': '0x4c367f1Df1e16263d55A896c0909cCa7333D835F',
-  'Polystrat VI': '0xf7F371f2E72E326d42323562a14ED01fF5a53D12',
-  'Optimus I': '0xCDA7deEf16f6b1BfC1bB5C89B7E4FAa91D9ebF7b',
-  'Optimus II': '0x746281b8fbDbd008729Dc9382392810F771B1BfD',
-  'Optimus III': '0x5a4317A5695aD6E86744eFC824414cF899f07C68',
-  'Basius I': '0x0fB55CEf7B12B76ea52900325461a5443F51B43F',
-  'Basius II': '0x728ca3b024Ba4c273695Df6e45e79DB675B8c756',
-  'Basius III': '0x9593C4524DF86f46935aa0eC996B4ccBe71c8234',
+// Copy of RETIRED_STAKING_PROGRAMS in olas-operate-middleware operate/ledger/profiles.py.
+const RETIRED: Record<string, Record<string, string>> = {
+  gnosis: {
+    pearl_alpha: '0xEE9F19b5DF06c7E8Bfc7B28745dcf944C504198A',
+    pearl_beta: '0xeF44Fb0842DDeF59D37f85D61A1eF492bbA6135d',
+    pearl_beta_2: '0x1c2F82413666d2a3fD8bC337b0268e62dDF67434',
+    pearl_beta_3: '0xBd59Ff0522aA773cB6074ce83cD1e4a05A457bc1',
+    pearl_beta_4: '0x3052451e1eAee78e62E169AfdF6288F8791F2918',
+    pearl_beta_5: '0x4Abe376Fda28c2F43b84884E5f822eA775DeA9F4',
+    pearl_beta_6: '0x6C6D01e8eA8f806eF0c22F0ef7ed81D868C1aB39',
+    pearl_beta_mech_marketplace: '0xDaF34eC46298b53a3d24CBCb431E84eBd23927dA',
+    pearl_beta_mech_marketplace_1: '0xAb10188207Ea030555f53C8A84339A92f473aa5e',
+    pearl_beta_mech_marketplace_2: '0x8d7bE092d154b01d404f1aCCFA22Cef98C613B5D',
+    pearl_beta_mech_marketplace_3: '0x9D00A0551F20979080d3762005C9B74D7Aa77b85',
+    pearl_beta_mech_marketplace_4: '0xE2f80659dB1069f3B6a08af1A62064190c119543',
+    pearl_beta_mech_marketplace_5: '0x536D04dBD9A2310152a0D2d8D18daDFCA8Bb26b0',
+    pearl_beta_mech_marketplace_6: '0xac3Ed39D18d9C951BD2e7F0024114849C0a25295',
+    pearl_beta_mech_marketplace_7: '0xB2303F9913f11131A74F4b05099Ced2043cc72C4',
+    pearl_beta_mech_marketplace_8: '0x12bdd401Ac300482f4017C64c6c930ee40424c08',
+    omenstrat_i: '0x1E215da0541B4a77a66e21F17413A877B84Ab129',
+    omenstrat_ii: '0xC2BbfC0d2F5a341DcdCc9f3B78FAF7B04f0244ff',
+    omenstrat_iii: '0xABD4f159a088E7f18FEE8241cF9367f1d746780f',
+    omenstrat_iv: '0xc9940B9dACA9FDf1B0cD6dE8e3D25ddDC8C9fd0D',
+    omenstrat_v: '0x93aAA7155942700cad74c250263fB2D0c6F72B27',
+    omenstrat_vi: '0xB7ab6F7e6993Df1f0c6A9B177B169Faf4b0C9CCa',
+    omenstrat_vii: '0xB801FD1728Eef27418FE03720b1FF3E769F35152',
+  },
+  polygon: {
+    polygon_beta_1: '0x9F1936f6afB5EAaA2220032Cf5e265F2Cc9511Cc',
+    polygon_beta_2: '0x22D58680F643333F93205B956a4Aa1dC203a16Ad',
+    polygon_beta_3: '0x8887C2852986e7cbaC99B6065fFe53074A6BCC26',
+    polystrat_i: '0x35C9C87a8caD9B7fd9d367Eb4Fd287365688E000',
+    polystrat_ii: '0xD7F69649691039E86F15153c7BD567aA0049d122',
+    polystrat_iii: '0x7dbF10769CA7528ec9aA440b668C716Caf08e7EA',
+    polystrat_iv: '0xb7D3Bad3a08889838096b4B583fA6785c614d0a5',
+    polystrat_v: '0x4c367f1Df1e16263d55A896c0909cCa7333D835F',
+    polystrat_vi: '0xf7F371f2E72E326d42323562a14ED01fF5a53D12',
+  },
+  optimism: {
+    optimus_alpha_2: '0xBCA056952D2A7a8dD4A002079219807CFDF9fd29',
+    optimus_alpha_3: '0x0f69f35652B1acdbD769049334f1AC580927E139',
+    optimus_alpha_4: '0x6891Cf116f9a3bDbD1e89413118eF81F69D298C3',
+    optimus_i: '0xCDA7deEf16f6b1BfC1bB5C89B7E4FAa91D9ebF7b',
+    optimus_ii: '0x746281b8fbDbd008729Dc9382392810F771B1BfD',
+    optimus_iii: '0x5a4317A5695aD6E86744eFC824414cF899f07C68',
+  },
+  base: {
+    agents_fun_2: '0x26FA75ef9Ccaa60E58260226A71e9d07564C01bF',
+    agents_fun_3: '0x4D4233EBF0473Ca8f34d105A6256A2389176F0Ce',
+    pett_ai_agent_2: '0xEA15F76D7316B09b3f89613e32d3B780619d61e2',
+    basius_i: '0x0fB55CEf7B12B76ea52900325461a5443F51B43F',
+    basius_ii: '0x728ca3b024Ba4c273695Df6e45e79DB675B8c756',
+    basius_iii: '0x9593C4524DF86f46935aa0eC996B4ccBe71c8234',
+  },
+  mode: {
+    optimus_alpha: '0x5fc25f50E96857373C64dC0eDb1AbCBEd4587e91',
+    modius_alpha: '0x534C0A05B6d4d28d5f3630D6D74857B253cf8332',
+  },
 };
 
-// The programs Pearl stakes on today (olas-operate-middleware `STAKING`, not retired).
+const RETIRED_ENTRIES = Object.entries(RETIRED).flatMap(([chain, programs]) =>
+  Object.entries(programs).map(([name, address]) => [`${chain} ${name}`, address]),
+);
+
 const PEARL_CURRENT = {
   'Omenstrat VIII': '0x9C254A169D71cFF6766D9702425Ec467B62B95EC',
   'Omenstrat IX': '0x36CB5b4e6befc5Cc3f6801Cc290C3d9148f6D7Cf',
@@ -52,7 +88,7 @@ const PEARL_CURRENT = {
 };
 
 describe('STAKING_CONTRACT_DETAILS', () => {
-  it.each(Object.entries(RETIRED))('%s is retired, so it is Not available', (_, address) => {
+  it.each(RETIRED_ENTRIES)('%s is Not available', (_, address) => {
     expect(availableOnFor(address)).toBeNull();
   });
 
@@ -60,7 +96,6 @@ describe('STAKING_CONTRACT_DETAILS', () => {
     expect(availableOnFor(address)).toEqual(['pearl']);
   });
 
-  // LST runs on staking v1 (0.1.0); Live lists only v4 contracts.
   it('LST is Not available', () => {
     expect(availableOnFor('0x22fa631064a99c43196ec5f8324b73211ced98f9')).toBeNull();
   });
