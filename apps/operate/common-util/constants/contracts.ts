@@ -132,10 +132,6 @@ export const STAKING_CONTRACT_DETAILS: Record<Address, StakingContractDetailsInf
   '0x000000000000000000000000e56df1e563de1b10715cb313d514af350d207212': {
     availableOn: ['lst'],
   },
-  // LST
-  '0x00000000000000000000000022fa631064a99c43196ec5f8324b73211ced98f9': {
-    availableOn: ['lst'],
-  },
   // Quickstart Beta Mech MarketPlace - Expert 7
   '0x000000000000000000000000aaecdf4d0cbd6ca0622892ac6044472f3912a5f3': {
     availableOn: ['lst'],
@@ -148,80 +144,72 @@ export const STAKING_CONTRACT_DETAILS: Record<Address, StakingContractDetailsInf
   '0x0000000000000000000000001f81cf353051daa8919d1777c58b667025794ddc': {
     availableOn: ['lst'],
   },
-  // Basius I
-  '0x0000000000000000000000000fb55cef7b12b76ea52900325461a5443f51b43f': {
+  // Omenstrat VIII
+  '0x0000000000000000000000009c254a169d71cff6766d9702425ec467b62b95ec': {
     availableOn: ['pearl'],
   },
-  // Basius II
-  '0x000000000000000000000000728ca3b024ba4c273695df6e45e79db675b8c756': {
+  // Omenstrat IX
+  '0x00000000000000000000000036cb5b4e6befc5cc3f6801cc290c3d9148f6d7cf': {
     availableOn: ['pearl'],
   },
-  // Basius III
-  '0x0000000000000000000000009593c4524df86f46935aa0ec996b4ccbe71c8234': {
+  // Omenstrat X
+  '0x000000000000000000000000d467492f65fca11786982b9743ed4e1f79ce81a1': {
     availableOn: ['pearl'],
   },
-  // Omenstrat I
-  '0x0000000000000000000000001e215da0541b4a77a66e21f17413a877b84ab129': {
+  // Connect I (gnosis)
+  '0x000000000000000000000000e09b0b884a0d483f52be854cdaaa59e0150bf9c2': {
     availableOn: ['pearl'],
   },
-  // Omenstrat II
-  '0x000000000000000000000000c2bbfc0d2f5a341dcdcc9f3b78faf7b04f0244ff': {
+  // Connect II (gnosis)
+  '0x000000000000000000000000c6860d6127fa605403f1567513d9c6ebfb8a278a': {
     availableOn: ['pearl'],
   },
-  // Omenstrat III
-  '0x000000000000000000000000abd4f159a088e7f18fee8241cf9367f1d746780f': {
+  // Polystrat VII
+  '0x0000000000000000000000001efb70d9e7ec63f7cc51bf684e3e4af54ef3ce46': {
     availableOn: ['pearl'],
   },
-  // Omenstrat IV
-  '0x000000000000000000000000c9940b9daca9fdf1b0cd6de8e3d25dddc8c9fd0d': {
+  // Polystrat VIII
+  '0x000000000000000000000000003685c1f4b978e4d975d2457f707e8d6eedc62e': {
     availableOn: ['pearl'],
   },
-  // Omenstrat V
-  '0x00000000000000000000000093aaa7155942700cad74c250263fb2d0c6f72b27': {
+  // Polystrat IX
+  '0x0000000000000000000000001674997da73bfb3116ac251ff9e1db2905d18223': {
     availableOn: ['pearl'],
   },
-  // Omenstrat VI
-  '0x000000000000000000000000b7ab6f7e6993df1f0c6a9b177b169faf4b0c9cca': {
+  // Optimus IV
+  '0x000000000000000000000000ada8afb446576483b791f58da33b20ebd217c1fe': {
     availableOn: ['pearl'],
   },
-  // Omenstrat VII
-  '0x000000000000000000000000b801fd1728eef27418fe03720b1ff3e769f35152': {
+  // Optimus V
+  '0x000000000000000000000000767f4101183ca56325270facbf0fcddfefd043aa': {
     availableOn: ['pearl'],
   },
-  // Optimus I
-  '0x000000000000000000000000cda7deef16f6b1bfc1bb5c89b7e4faa91d9ebf7b': {
+  // Optimus VI
+  '0x000000000000000000000000307a23a821f7b837308cfd7673650674b5780b36': {
     availableOn: ['pearl'],
   },
-  // Optimus II
-  '0x000000000000000000000000746281b8fbdbd008729dc9382392810f771b1bfd': {
+  // Basius IV
+  '0x000000000000000000000000180e4a9a59ba5b6817fa0668a864343147e8a63b': {
     availableOn: ['pearl'],
   },
-  // Optimus III
-  '0x0000000000000000000000005a4317a5695ad6e86744efc824414cf899f07c68': {
+  // Basius V
+  '0x000000000000000000000000ad7f7de6909f1de49c14f4003d37485a02012159': {
     availableOn: ['pearl'],
   },
-  // Polystrat I
-  '0x00000000000000000000000035c9c87a8cad9b7fd9d367eb4fd287365688e000': {
+  // Basius VI
+  '0x0000000000000000000000003639e1c2f9a7ff11aadd239cd778a7b5af39820b': {
     availableOn: ['pearl'],
   },
-  // Polystrat II
-  '0x000000000000000000000000d7f69649691039e86f15153c7bd567aa0049d122': {
+  // Connect I (robinhood)
+  '0x000000000000000000000000228dc61b838d6ed82347a93aa2cd3e28544808ea': {
     availableOn: ['pearl'],
   },
-  // Polystrat III
-  '0x0000000000000000000000007dbf10769ca7528ec9aa440b668c716caf08e7ea': {
+  // Connect II (robinhood)
+  '0x000000000000000000000000009cda4d71c56db6a1bac850483db8e01d32884e': {
     availableOn: ['pearl'],
   },
-  // Polystrat IV
-  '0x000000000000000000000000b7d3bad3a08889838096b4b583fa6785c614d0a5': {
-    availableOn: ['pearl'],
-  },
-  // Polystrat V
-  '0x0000000000000000000000004c367f1df1e16263d55a896c0909cca7333d835f': {
-    availableOn: ['pearl'],
-  },
-  // Polystrat VI
-  '0x000000000000000000000000f7f371f2e72e326d42323562a14ed01ff5a53d12': {
+  // Connect III (robinhood)
+  '0x0000000000000000000000007bb72fa48b274672cb6a362045cdcf470aee99b2': {
     availableOn: ['pearl'],
   },
 };
