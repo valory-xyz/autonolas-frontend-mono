@@ -1,5 +1,10 @@
 import '@testing-library/jest-dom';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
+import {
+  STAKING_CONTRACT_DETAILS,
+  sanitizeAvailableOn,
+  toNomineeKey,
+} from 'common-util/constants/contracts';
 import { StakingContract } from 'types';
 
 import { ContractsPage } from './index';
@@ -115,5 +120,50 @@ describe('ContractsPage snapshot fallback once the client settles', () => {
 
     expect(screen.getByText('Live Contract')).toBeInTheDocument();
     expect(screen.queryByText('Prerendered Contract')).not.toBeInTheDocument();
+  });
+});
+
+// Rows built the way both fetchers build them: `availableOn` comes from STAKING_CONTRACT_DETAILS.
+describe('ContractsPage retired and current Pearl contracts', () => {
+  const row = (name: string, address: string, chainId: number): StakingContract => {
+    const key = toNomineeKey(address);
+    return {
+      ...SNAPSHOT[0],
+      key,
+      address: address.toLowerCase() as StakingContract['address'],
+      chainId,
+      metadata: { name, description: '' },
+      availableOn: sanitizeAvailableOn(STAKING_CONTRACT_DETAILS[key]?.availableOn),
+    };
+  };
+
+  const retired = row('Omenstrat I', '0x1E215da0541B4a77a66e21F17413A877B84Ab129', 100);
+  const replacement = row('Omenstrat VIII', '0x9C254A169D71cFF6766D9702425Ec467B62B95EC', 100);
+  const lst = row('LST', '0x22fa631064a99c43196ec5f8324b73211ced98f9', 100);
+
+  beforeEach(() => {
+    mockUseStakingContractsList.mockReturnValue({ contracts: [], isLoading: true });
+  });
+
+  it('lists the replacement as Live with a Pearl button, not the retired one', () => {
+    render(<ContractsPage initialContracts={[retired, lst, replacement]} />);
+
+    expect(screen.getByText('Omenstrat VIII')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'pearl' })).toBeInTheDocument();
+    expect(screen.queryByText('Omenstrat I')).not.toBeInTheDocument();
+    expect(screen.queryByText('LST')).not.toBeInTheDocument();
+  });
+
+  it('lists the retired contracts, including LST, under Not available', () => {
+    render(<ContractsPage initialContracts={[retired, lst, replacement]} />);
+
+    fireEvent.click(screen.getByText('Not available'));
+
+    expect(screen.getByText('Omenstrat I')).toBeInTheDocument();
+    expect(screen.getByText('LST')).toBeInTheDocument();
+    const buttons = screen.getAllByRole('button', { name: 'Not available yet' });
+    expect(buttons).toHaveLength(2);
+    buttons.forEach((b) => expect(b).toBeDisabled());
+    expect(screen.queryByText('Omenstrat VIII')).not.toBeInTheDocument();
   });
 });
