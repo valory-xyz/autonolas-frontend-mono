@@ -8,9 +8,12 @@ import { Address } from 'viem';
 import { useAccount } from 'wagmi';
 
 import { CHAIN_NAMES, RETAINER_ADDRESS } from 'libs/util-constants/src';
+import { getBytes32FromAddress } from 'libs/util-functions/src';
 
 import { INVALIDATE_AFTER_UPDATE_KEYS } from 'common-util/constants/scopeKeys';
 import { voteForNomineeWeights } from 'common-util/functions/requests';
+import { resetState } from 'common-util/functions/resetState';
+import { getRolloverVotes } from 'common-util/functions/rollover';
 import { useAppDispatch, useAppSelector } from 'store/index';
 
 import { ConfirmModal } from './ConfirmModal';
@@ -21,8 +24,6 @@ import {
   checkNoRemovedNominees,
   checkNotNegativeSlope,
 } from './validations';
-import { resetState } from 'common-util/functions/resetState';
-import { getBytes32FromAddress } from 'libs/util-functions/src';
 
 const { Paragraph, Text } = Typography;
 
@@ -100,7 +101,10 @@ export const EditVotes = ({ allocations, setAllocations, setIsUpdating }: EditVo
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
 
-  const onCancel = () => setAllocations([]);
+  const onCancel = () => {
+    setAllocations([]);
+    if (Object.keys(userVotes).length > 0) setIsUpdating(false);
+  };
 
   const updateAllocation = (value: number, index: number) => {
     setAllocations((prev) => {
@@ -117,6 +121,8 @@ export const EditVotes = ({ allocations, setAllocations, setIsUpdating }: EditVo
   // Sum of allocated weights, where 1% is represented as 100 (100% = 10,000)
   const allocatedPower = allocations.reduce((sum, item) => sum + item.weight * 100, 0);
   const isError = allocatedPower > MAX_ALLOCATED_POWER;
+  const canMoveToRollover =
+    Object.keys(userVotes).length > 0 && getRolloverVotes(userVotes).length > 0;
 
   const showModal = () => setIsModalOpen(true);
   const closeModal = () => setIsModalOpen(false);
@@ -149,7 +155,10 @@ export const EditVotes = ({ allocations, setAllocations, setIsUpdating }: EditVo
       });
     }
 
-    const votes = getReorderedVotes(allocationsWithRetainer, userVotes, stakingContracts);
+    const votes =
+      allocatedPower === 0
+        ? getRolloverVotes(userVotes)
+        : getReorderedVotes(allocationsWithRetainer, userVotes, stakingContracts);
 
     const nominees: Address[] = [];
     const chainIds: number[] = [];
@@ -220,7 +229,7 @@ export const EditVotes = ({ allocations, setAllocations, setIsUpdating }: EditVo
           size="large"
           type="primary"
           onClick={showModal}
-          disabled={allocations.length === 0 || allocatedPower === 0 || isError}
+          disabled={isError || (allocatedPower === 0 && !canMoveToRollover)}
         >
           Update voting weight
         </Button>

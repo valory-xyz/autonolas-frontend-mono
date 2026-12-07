@@ -3,31 +3,32 @@ import {
   Button,
   Flex,
   Modal,
-  notification,
   Space,
   Statistic,
   Table,
   Tooltip,
   Typography,
+  notification,
 } from 'antd';
 import { ColumnsType } from 'antd/es/table';
 import { Dispatch, SetStateAction, useEffect, useMemo, useState } from 'react';
 import styled from 'styled-components';
 import { Allocation } from 'types';
+import { useAccount } from 'wagmi';
 
 import { COLOR } from 'libs/ui-theme/src';
 import { CHAIN_NAMES, RETAINER_ADDRESS } from 'libs/util-constants/src';
-
-import { NextWeekTooltip } from 'components/NextWeekTooltip';
-import { useAppDispatch, useAppSelector } from 'store/index';
-import { Address } from 'viem';
-import { useAccount } from 'wagmi';
-import { voteForNomineeWeights } from 'common-util/functions';
-import { INVALIDATE_AFTER_UPDATE_KEYS } from 'common-util/constants/scopeKeys';
-import { RevokePower } from './RevokePower';
-import { resetState } from 'common-util/functions/resetState';
-import { useRemovedVotedNominees } from 'hooks/useRemovedNominees';
 import { getBytes32FromAddress } from 'libs/util-functions/src';
+
+import { INVALIDATE_AFTER_UPDATE_KEYS } from 'common-util/constants/scopeKeys';
+import { voteForNomineeWeights } from 'common-util/functions';
+import { resetState } from 'common-util/functions/resetState';
+import { getRolloverVotes } from 'common-util/functions/rollover';
+import { NextWeekTooltip } from 'components/NextWeekTooltip';
+import { useRemovedVotedNominees } from 'hooks/useRemovedNominees';
+import { useAppDispatch, useAppSelector } from 'store/index';
+
+import { RevokePower } from './RevokePower';
 
 const ONE_DAY_IN_MS = 24 * 60 * 60 * 1000;
 const TEN_DAYS_IN_MS = 10 * ONE_DAY_IN_MS;
@@ -124,6 +125,7 @@ export const Votes = ({ setIsUpdating, setAllocations }: VotesProps) => {
 
   const [isResetModalOpen, setIsResetModalOpen] = useState(false);
   const [isResetLoading, setIsResetLoading] = useState(false);
+  const rolloverVotes = useMemo(() => getRolloverVotes(userVotes), [userVotes]);
 
   const showResetModal = () => setIsResetModalOpen(true);
   const closeResetModal = () => setIsResetModalOpen(false);
@@ -164,31 +166,16 @@ export const Votes = ({ setIsUpdating, setAllocations }: VotesProps) => {
 
     setIsResetLoading(true);
 
-    const nominees: Address[] = [];
-    const chainIds: number[] = [];
-    const weights: string[] = [];
-
-    Object.keys(userVotes).forEach((address) => {
-      const contract = stakingContracts.find((contract) => contract.address === address);
-      if (contract) {
-        // Set each staking contract's weight to 0
-        nominees.push(contract.address);
-        chainIds.push(contract.chainId);
-        weights.push('0');
-      } else if (address === getBytes32FromAddress(RETAINER_ADDRESS)) {
-        // set the retainer's weight to 0
-        nominees.push(getBytes32FromAddress(RETAINER_ADDRESS));
-        chainIds.push(1);
-        weights.push('0');
-      }
-    });
+    const nominees = rolloverVotes.map((vote) => vote.address);
+    const chainIds = rolloverVotes.map((vote) => vote.chainId);
+    const weights = rolloverVotes.map((vote) => vote.weight);
 
     // Vote
     voteForNomineeWeights({ account, nominees, chainIds, weights })
       .then(() => {
         closeResetModal();
         notification.success({
-          message: 'Your votes have been reset',
+          message: 'Your voting weight has been moved to the Rollover Pool',
         });
 
         resetState(INVALIDATE_AFTER_UPDATE_KEYS, dispatch);
@@ -260,8 +247,12 @@ export const Votes = ({ setIsUpdating, setAllocations }: VotesProps) => {
             </Text>
           )}
           <Flex gap={8} wrap="wrap" className="ml-auto">
-            <Button size="large" disabled={votesBlocked} onClick={showResetModal}>
-              Reset all weights
+            <Button
+              size="large"
+              disabled={votesBlocked || rolloverVotes.length === 0}
+              onClick={showResetModal}
+            >
+              Reset staking weights
             </Button>
             <Button size="large" type="primary" disabled={votesBlocked} onClick={startEditing}>
               Update voting weight
@@ -277,17 +268,18 @@ export const Votes = ({ setIsUpdating, setAllocations }: VotesProps) => {
         />
       </VotesRoot>
       <Modal
-        title="Reset all weights"
+        title="Reset staking weights"
         open={isResetModalOpen}
         onOk={resetAllWeights}
         onCancel={closeResetModal}
         cancelText="Cancel"
-        okText="Reset all weights"
+        okText="Reset staking weights"
         confirmLoading={isResetLoading}
       >
         <Paragraph>
-          This will seize all your voting weight, including unallocated ones applied to the Rollover
-          Pool.
+          This will remove your votes from all staking contracts and allocate 100% of your voting
+          weight to the Rollover Pool. Unused staking incentives can be recycled into future epochs
+          by calling retain.
         </Paragraph>
         <Paragraph>
           After you confirm, you’ll enter a 10 day cooldown period. You won&apos;t be able to update
