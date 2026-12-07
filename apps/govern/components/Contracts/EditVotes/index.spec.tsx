@@ -1,9 +1,10 @@
 import '@testing-library/jest-dom';
-import { render, screen } from '@testing-library/react';
+import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { FC } from 'react';
+import { FC, useState } from 'react';
 import { Allocation, StakingContract } from 'types';
 
+import { voteForNomineeWeights } from 'common-util/functions/requests';
 import { useAppSelector } from 'store/index';
 
 import { EditVotes } from '.';
@@ -12,6 +13,13 @@ jest.mock('wagmi', () => ({
   useAccount: jest.fn().mockReturnValue({ address: '0x1234', isConnected: true }),
 }));
 jest.mock('common-util/functions/requests', () => ({ voteForNomineeWeights: jest.fn() }));
+jest.mock('common-util/functions/resetState', () => ({ resetState: jest.fn() }));
+jest.mock('./validations', () => ({
+  checkNoRemovedNominees: jest.fn().mockResolvedValue(true),
+  checkNoDisabledContracts: jest.fn().mockResolvedValue(true),
+  checkNotNegativeSlope: jest.fn().mockResolvedValue(true),
+  checkLockNotExpired: jest.fn().mockResolvedValue(true),
+}));
 jest.mock('context/Web3ModalProvider', () => ({
   queryClient: jest.fn().mockReturnValue({ removeQueries: jest.fn() }),
 }));
@@ -161,5 +169,66 @@ describe('<EditVotes />', () => {
       const updateButton = screen.getByRole('button', { name: 'Update voting weight' });
       expect(updateButton as HTMLButtonElement).toBeDisabled();
     });
+  });
+
+  it.each(['remove', 'zero'])(
+    'moves all weight to the rollover pool when we %s the final allocation',
+    async (action) => {
+      const retainer = '0x000000000000000000000000000000000000000000000000000000000000dead';
+      const power = { power: 100, slope: 0, end: 0 };
+      jest.mocked(useAppSelector).mockReturnValue({
+        stakingContracts: [mockContract1],
+        userVotes: { [mockContract1.address]: { current: power, next: power, chainId: 1 } },
+      });
+      jest.mocked(voteForNomineeWeights).mockResolvedValueOnce({
+        status: 'success',
+      } as Awaited<ReturnType<typeof voteForNomineeWeights>>);
+      const StatefulEditor = () => {
+        const [allocations, setAllocations] = useState<Allocation[]>([
+          { ...mockContract1, weight: 100 },
+        ]);
+        return (
+          <EditVotes
+            allocations={allocations}
+            setAllocations={setAllocations}
+            setIsUpdating={() => {}}
+          />
+        );
+      };
+      render(<StatefulEditor />);
+      if (action === 'remove') {
+        await userEvent.click(screen.getByTestId('remove-allocation-button-0'));
+      } else {
+        const input = screen.getByTestId('my-voting-weight-input-0');
+        await userEvent.clear(input);
+        await userEvent.type(input, '0');
+      }
+      const updateButton = screen.getByRole('button', { name: 'Update voting weight' });
+      expect(updateButton).toBeEnabled();
+      await userEvent.click(updateButton);
+      expect(screen.getByText(/100% of your voting power is unallocated/)).toBeInTheDocument();
+      await userEvent.click(screen.getByRole('button', { name: 'Confirm voting weight' }));
+      await waitFor(() =>
+        expect(voteForNomineeWeights).toHaveBeenCalledWith({
+          account: '0x1234',
+          nominees: [mockContract1.address, retainer],
+          chainIds: [1, 1],
+          weights: ['0', '10000'],
+        }),
+      );
+    },
+  );
+
+  it('can cancel the empty editor without submitting a rollover transaction', async () => {
+    const setIsUpdating = jest.fn();
+    const power = { power: 100, slope: 0, end: 0 };
+    jest.mocked(useAppSelector).mockReturnValue({
+      stakingContracts: [mockContract1],
+      userVotes: { [mockContract1.address]: { current: power, next: power, chainId: 1 } },
+    });
+    render(<EditVotes allocations={[]} setAllocations={() => {}} setIsUpdating={setIsUpdating} />);
+    await userEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(setIsUpdating).toHaveBeenCalledWith(false);
+    expect(voteForNomineeWeights).not.toHaveBeenCalled();
   });
 });

@@ -2,6 +2,8 @@ import '@testing-library/jest-dom';
 import { render, screen } from '@testing-library/react';
 import { Allocation } from 'types';
 
+import { useAppSelector } from 'store/index';
+
 import { MyVotingWeight } from './MyVotingWeight';
 
 jest.mock('wagmi', () => ({
@@ -25,7 +27,10 @@ jest.mock('store/index', () => ({
   }),
 }));
 jest.mock('components/Login', () => ({ LoginV2: 'Login' }));
-jest.mock('../EditVotes', () => ({ EditVotes: 'EditVotes' }));
+jest.mock('../EditVotes', () => ({ EditVotes: () => <div data-testid="edit-votes" /> }));
+jest.mock('../../Donate/hooks', () => ({
+  useThresholdData: jest.fn().mockReturnValue({ nextEpochEndTime: null }),
+}));
 jest.mock('./Votes', () => ({ Votes: 'Votes' }));
 
 const allocationsMock: Allocation[] = [];
@@ -59,5 +64,21 @@ describe('<MyVotingWeight/>', () => {
     expect(
       screen.getByText(/You haven't added any staking contracts to vote on yet./),
     ).toBeInTheDocument();
+  });
+
+  it('keeps the editor visible when the final allocation is removed from existing votes', () => {
+    jest.mocked(useAppSelector).mockReturnValue({
+      isUserVotesLoading: false,
+      userVotes: { '0x1234': {} },
+    });
+    render(
+      <MyVotingWeight
+        isUpdating
+        allocations={[]}
+        setAllocations={() => {}}
+        setIsUpdating={() => {}}
+      />,
+    );
+    expect(screen.getByTestId('edit-votes')).toBeInTheDocument();
   });
 });
