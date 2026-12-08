@@ -1,0 +1,95 @@
+/**
+ * @jest-environment node
+ */
+import type { NextApiRequest, NextApiResponse } from 'next';
+
+import handler from '../../../pages/api/zendesk/create-ticket';
+import { createRes } from '../helpers';
+
+jest.mock('../../../utils', () => ({
+  ...jest.requireActual('../../../utils/cors'),
+  ...jest.requireActual('../../../utils/zendesk'),
+  getZendeskRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
+}));
+
+const fetchMock = jest.fn();
+
+const call = async (body: Record<string, unknown>) => {
+  const res = createRes();
+  await handler(
+    { method: 'POST', headers: {}, body } as unknown as NextApiRequest,
+    res as unknown as NextApiResponse,
+  );
+  return res;
+};
+
+const ticket = (overrides: Record<string, unknown> = {}) => ({
+  email: 'user@example.com',
+  subject: 'Agent will not start',
+  description: 'It stops after funding.',
+  ...overrides,
+});
+
+describe('POST /api/zendesk/create-ticket', () => {
+  beforeEach(() => {
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValue({ ok: true, json: async () => ({ ticket: { id: 1 } }) });
+    global.fetch = fetchMock as unknown as typeof fetch;
+  });
+
+  it('creates a ticket with a subject of exactly 100 and a description of exactly 2,000 characters', async () => {
+    const res = await call(ticket({ subject: 's'.repeat(100), description: 'd'.repeat(2000) }));
+
+    expect(res.statusCode).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses a subject over 100 characters without calling Zendesk', async () => {
+    const res = await call(ticket({ subject: 's'.repeat(101) }));
+
+    expect(res.statusCode).toBe(400);
+    expect(res.body).toEqual({
+      error: 'Bad request',
+      message: 'Subject must be 100 characters or fewer',
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('refuses a description over 2,000 characters without calling Zendesk', async () => {
+    const res = await call(ticket({ description: 'd'.repeat(2001) }));
+
+    expect(res.statusCode).toBe(400);
+    expect(res.body).toEqual({
+      error: 'Bad request',
+      message: 'Description must be 2,000 characters or fewer',
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('reports the subject when both are over the limit', async () => {
+    const res = await call(ticket({ subject: 's'.repeat(101), description: 'd'.repeat(2001) }));
+
+    expect(res.statusCode).toBe(400);
+    expect(res.body).toEqual({
+      error: 'Bad request',
+      message: 'Subject must be 100 characters or fewer',
+    });
+  });
+
+  it('measures the raw text, without trimming', async () => {
+    const res = await call(ticket({ subject: ` ${'s'.repeat(99)} ` }));
+
+    expect(res.statusCode).toBe(400);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['subject', ['s'.repeat(101)]],
+    ['description', { text: 'd' }],
+  ])('refuses a non-string %s without calling Zendesk', async (field, value) => {
+    const res = await call(ticket({ [field]: value }));
+
+    expect(res.statusCode).toBe(400);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
