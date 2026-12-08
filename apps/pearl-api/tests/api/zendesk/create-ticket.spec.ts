@@ -76,8 +76,11 @@ describe('POST /api/zendesk/create-ticket', () => {
     });
   });
 
-  it('measures the raw text, without trimming', async () => {
-    const res = await call(ticket({ subject: ` ${'s'.repeat(99)} ` }));
+  it.each([
+    ['subject', ` ${'s'.repeat(99)} `],
+    ['description', ` ${'d'.repeat(1999)} `],
+  ])('measures the raw %s, without trimming', async (field, value) => {
+    const res = await call(ticket({ [field]: value }));
 
     expect(res.statusCode).toBe(400);
     expect(fetchMock).not.toHaveBeenCalled();

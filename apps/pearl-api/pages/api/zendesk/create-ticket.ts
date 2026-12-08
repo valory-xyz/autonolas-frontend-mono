@@ -1,13 +1,10 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
 
-import {
-  ZENDESK_BASE_URL,
-  ZENDESK_DESCRIPTION_MAX_CHARS,
-  ZENDESK_SUBJECT_MAX_CHARS,
-} from '../../../constants';
+import { ZENDESK_BASE_URL } from '../../../constants';
 import type { ZendeskTicketResponse } from '../../../types';
 import {
   generateZendeskTicketInfo,
+  getTicketFieldError,
   getZendeskRequestHeaders,
   setCorsHeaders,
 } from '../../../utils';
@@ -45,24 +42,9 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
         .json({ error: 'Bad request', message: 'One or more of the required fields is missing' });
     }
 
-    if (typeof subject !== 'string' || typeof description !== 'string') {
-      return res
-        .status(400)
-        .json({ error: 'Bad request', message: 'Subject and description must be text' });
-    }
-
-    if (subject.length > ZENDESK_SUBJECT_MAX_CHARS) {
-      return res.status(400).json({
-        error: 'Bad request',
-        message: `Subject must be ${ZENDESK_SUBJECT_MAX_CHARS.toLocaleString('en-US')} characters or fewer`,
-      });
-    }
-
-    if (description.length > ZENDESK_DESCRIPTION_MAX_CHARS) {
-      return res.status(400).json({
-        error: 'Bad request',
-        message: `Description must be ${ZENDESK_DESCRIPTION_MAX_CHARS.toLocaleString('en-US')} characters or fewer`,
-      });
+    const fieldError = getTicketFieldError(subject, description);
+    if (fieldError) {
+      return res.status(400).json({ error: 'Bad request', message: fieldError });
     }
 
     const headers = getZendeskRequestHeaders();
