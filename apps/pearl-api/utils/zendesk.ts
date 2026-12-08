@@ -83,7 +83,6 @@ export const isValidFileName = (fileName: string): boolean => {
   return true;
 };
 
-/** Why a ticket's subject or description cannot be sent, or null when both can. */
 export const getTicketFieldError = (subject: unknown, description: unknown): string | null => {
   if (typeof subject !== 'string' || typeof description !== 'string') {
     return 'Subject and description must be text';

@@ -77,12 +77,13 @@ describe('POST /api/zendesk/create-ticket', () => {
   });
 
   it.each([
-    ['subject', ` ${'s'.repeat(99)} `],
-    ['description', ` ${'d'.repeat(1999)} `],
-  ])('measures the raw %s, without trimming', async (field, value) => {
+    ['subject', ` ${'s'.repeat(99)} `, 'Subject must be 100 characters or fewer'],
+    ['description', ` ${'d'.repeat(1999)} `, 'Description must be 2,000 characters or fewer'],
+  ])('measures the raw %s, without trimming', async (field, value, message) => {
     const res = await call(ticket({ [field]: value }));
 
     expect(res.statusCode).toBe(400);
+    expect(res.body).toEqual({ error: 'Bad request', message });
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -93,6 +94,21 @@ describe('POST /api/zendesk/create-ticket', () => {
     const res = await call(ticket({ [field]: value }));
 
     expect(res.statusCode).toBe(400);
+    expect(res.body).toEqual({
+      error: 'Bad request',
+      message: 'Subject and description must be text',
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('reports a missing field before checking types and lengths', async () => {
+    const res = await call(ticket({ subject: undefined, description: 'd'.repeat(2001) }));
+
+    expect(res.statusCode).toBe(400);
+    expect(res.body).toEqual({
+      error: 'Bad request',
+      message: 'One or more of the required fields is missing',
+    });
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });
