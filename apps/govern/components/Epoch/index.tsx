@@ -18,7 +18,7 @@ import { EpochCheckpointRow, EpochStatus } from './styles';
 const { Title, Paragraph, Text } = Typography;
 
 // Disable if the "Start new epoch" button should be shown
-const isStartNewEpochShown = true;
+const isStartNewEpochShown = false;
 
 // Set to true to temporarily disable the "Start new epoch" button
 const isStartNewEpochDisabled = false;
