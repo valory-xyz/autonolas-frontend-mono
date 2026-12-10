@@ -76,6 +76,7 @@ const AGENT_POLICIES: Record<AgentId, AgentPolicy> = {
       'RU', // Russia
       'SD', // Sudan
       'SG', // Singapore
+      'SI', // Slovenia
       'SK', // Slovakia
       'SO', // Somalia
       'SS', // South Sudan
