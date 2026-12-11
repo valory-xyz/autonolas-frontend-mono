@@ -4,6 +4,7 @@ import { ZENDESK_BASE_URL } from '../../../constants';
 import type { ZendeskTicketResponse } from '../../../types';
 import {
   generateZendeskTicketInfo,
+  getTicketFieldError,
   getZendeskRequestHeaders,
   setCorsHeaders,
 } from '../../../utils';
@@ -39,6 +40,11 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       return res
         .status(400)
         .json({ error: 'Bad request', message: 'One or more of the required fields is missing' });
+    }
+
+    const fieldError = getTicketFieldError(subject, description);
+    if (fieldError) {
+      return res.status(400).json({ error: 'Bad request', message: fieldError });
     }
 
     const headers = getZendeskRequestHeaders();

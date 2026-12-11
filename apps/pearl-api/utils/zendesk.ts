@@ -1,4 +1,8 @@
-import { ZENDESK_CONFIG } from '../constants';
+import {
+  ZENDESK_CONFIG,
+  ZENDESK_DESCRIPTION_MAX_CHARS,
+  ZENDESK_SUBJECT_MAX_CHARS,
+} from '../constants';
 
 export const getZendeskRequestHeaders = (contentType: string = 'application/json') => {
   if (!ZENDESK_CONFIG.API_EMAIL || !ZENDESK_CONFIG.API_TOKEN) {
@@ -77,4 +81,17 @@ export const isValidFileName = (fileName: string): boolean => {
   if (!/^[A-Za-z0-9][A-Za-z0-9 _.()\-!~*]*$/.test(fileName)) return false;
 
   return true;
+};
+
+export const getTicketFieldError = (subject: unknown, description: unknown): string | null => {
+  if (typeof subject !== 'string' || typeof description !== 'string') {
+    return 'Subject and description must be text';
+  }
+  if (subject.length > ZENDESK_SUBJECT_MAX_CHARS) {
+    return `Subject must be ${ZENDESK_SUBJECT_MAX_CHARS.toLocaleString('en-US')} characters or fewer`;
+  }
+  if (description.length > ZENDESK_DESCRIPTION_MAX_CHARS) {
+    return `Description must be ${ZENDESK_DESCRIPTION_MAX_CHARS.toLocaleString('en-US')} characters or fewer`;
+  }
+  return null;
 };
