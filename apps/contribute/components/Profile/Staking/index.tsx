@@ -6,7 +6,6 @@ import styled from 'styled-components';
 import { LeaderboardUser, Tweet } from 'store/types';
 
 import { StakingDetails } from './StakingDetails';
-import { useUpdateProfileIfOldServiceTerminated } from './hooks';
 
 const { Title, Paragraph } = Typography;
 
@@ -36,8 +35,6 @@ type StakingProps = {
 
 export const Staking = ({ profile, tweets }: StakingProps) => {
   const hasStaked = !!(profile?.service_id_old || profile?.service_id);
-
-  useUpdateProfileIfOldServiceTerminated(profile);
 
   return (
     <Card bordered={false}>

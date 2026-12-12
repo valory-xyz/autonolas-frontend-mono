@@ -8,4 +8,4 @@
 - **Serve**: `yarn nx run contribute:serve` → http://localhost:3003
 - **Test**: `yarn nx test contribute`
 - **Lint**: `yarn nx lint contribute`
-- **Env**: Copy root `.env.example` and set backend URL, PFP, Discord, AFMDB, and (for server-side features) agent DB vars. Wallet Project ID and RPCs for frontend.
+- **Env**: Copy root `.env.example` and set backend URL, PFP and Discord. Wallet Project ID and RPCs for frontend.
