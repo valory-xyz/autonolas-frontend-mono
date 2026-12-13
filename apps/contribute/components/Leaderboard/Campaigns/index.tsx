@@ -3,7 +3,6 @@ import { Card, Table, Typography } from 'antd';
 import React from 'react';
 import styled from 'styled-components';
 
-import { useAppSelector } from 'store/setup';
 import { Campaign } from 'types/moduleDetails';
 
 const { Title, Paragraph } = Typography;
@@ -84,19 +83,11 @@ const columns = [
 ];
 
 type CampaignsProps = {
-  /** Pre-rendered on the server; Redux takes over once the client has fetched. */
   initialCampaigns?: Campaign[];
 };
 
 export const Campaigns = ({ initialCampaigns }: CampaignsProps) => {
-  const { moduleDetails, isModuleDetailsLoading: isLoading } = useAppSelector(
-    (state) => state.setup,
-  );
-  const fetchedCampaigns = (moduleDetails?.twitter_campaigns?.campaigns || []).filter(
-    (campaign) => campaign.status === 'live',
-  );
-  // Once the client fetch has completed its answer wins, even if that answer is "none live".
-  const activeTwitterCampaigns = moduleDetails ? fetchedCampaigns : (initialCampaigns ?? []);
+  const activeTwitterCampaigns = initialCampaigns ?? [];
 
   return (
     <Card>
@@ -134,7 +125,6 @@ export const Campaigns = ({ initialCampaigns }: CampaignsProps) => {
             return desc;
           },
         }}
-        loading={isLoading}
         rowKey={'id'}
         pagination={false}
         scroll={{ x: 'max-content' }}

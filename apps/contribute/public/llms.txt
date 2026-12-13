@@ -14,7 +14,6 @@ Contribute is the Olas app where community members coordinate content marketing 
 - Staking (https://contribute.olas.network/staking): Stake OLAS tokens and earn rewards for posting about Olas on X.
 - Profiles: View individual contributor profiles with badge NFTs, points breakdown, and tweet history.
 - Badge NFT: Mint a free dynamically-generated badge NFT based on contribution tier.
-- State (https://contribute.olas.network/state): The current state of the Contribute system — active campaigns, point distributions and contribution statistics.
 
 ## Documentation
 
