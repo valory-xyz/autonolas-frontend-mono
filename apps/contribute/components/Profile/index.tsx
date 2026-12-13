@@ -1,4 +1,4 @@
-import { Card, Flex, List, Skeleton, Statistic, Typography } from 'antd';
+import { Card, Flex, List, Statistic, Typography } from 'antd';
 import { useRouter } from 'next/router';
 import { useEffect, useState } from 'react';
 import styled from 'styled-components';
@@ -163,25 +163,6 @@ const ProfileBody: React.FC<ProfileBodyProps> = ({ profile, tweets, id }) => {
 export const Profile: React.FC = () => {
   const router = useRouter();
   const { id } = router.query as { id: string };
-  const { leaderboard, isLeaderboardLoading, tweets, isTweetsLoading } = useAppSelector(
-    (state) => state.setup,
-  );
-  const profile = leaderboard.find((item: LeaderboardUser) => item.wallet_address === id);
-  const userTweets = profile
-    ? tweets.filter((tweet: Tweet) => tweet.twitter_user_id === profile.twitter_id)
-    : [];
 
-  if (isLeaderboardLoading || isTweetsLoading || leaderboard.length === 0 || tweets.length === 0) {
-    return <Skeleton active />;
-  }
-
-  return (
-    <ProfileBody
-      profile={
-        profile ? { ...profile, service_id_old: null, service_multisig_old: null } : undefined
-      }
-      tweets={userTweets}
-      id={id}
-    />
-  );
+  return <ProfileBody profile={undefined} tweets={[]} id={id} />;
 };

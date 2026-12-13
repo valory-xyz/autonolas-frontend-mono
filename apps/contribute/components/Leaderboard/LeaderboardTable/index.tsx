@@ -8,7 +8,6 @@ import { NA } from 'libs/util-constants/src';
 
 import { LeaderboardRow } from 'common-util/api/leaderboard';
 import { getName, getTier } from 'common-util/functions';
-import { useAppSelector } from 'store/setup';
 
 const { Text, Title, Paragraph } = Typography;
 
@@ -122,12 +121,7 @@ type LeaderboardTableProps = {
 };
 
 export const LeaderboardTable = ({ initialLeaderboard }: LeaderboardTableProps) => {
-  const isLoading = useAppSelector((state) => state.setup.isLeaderboardLoading);
-  const leaderboard = useAppSelector((state) => state.setup.leaderboard);
-
-  // Use SSR data as fallback while Redux store is loading/empty
-  const displayData: LeaderboardRow[] =
-    leaderboard.length > 0 ? leaderboard : (initialLeaderboard ?? []);
+  const displayData: LeaderboardRow[] = initialLeaderboard ?? [];
 
   return (
     <Card className="section">
@@ -140,7 +134,6 @@ export const LeaderboardTable = ({ initialLeaderboard }: LeaderboardTableProps) 
       <Table
         columns={columns}
         dataSource={displayData}
-        loading={isLoading && displayData.length === 0}
         pagination={false}
         rowKey="id"
         scroll={{ x: 'max-content' }}
