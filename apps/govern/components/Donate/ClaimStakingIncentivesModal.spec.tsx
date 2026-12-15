@@ -141,6 +141,17 @@ describe('<ClaimStakingIncentivesModal /> plan preview', () => {
     expect(screen.getByText(/Gas only/)).toBeInTheDocument();
   });
 
+  it('names a known staking contract from its bytes32 nominee account', () => {
+    // Plan targets and stored staking contract addresses are both bytes32 nominee accounts.
+    mockPlan.current = planOf([history({ target: T1 }), history({ target: T2 })]);
+    renderModal();
+
+    expect(screen.getAllByText('Pool One').length).toBeGreaterThan(0);
+    // A target with no stored contract falls back to its shortened address.
+    expect(screen.getAllByText('0x2222…2222').length).toBeGreaterThan(0);
+    expect(screen.queryByText('0x1111…1111')).toBeNull();
+  });
+
   it('shows the next transaction as a cursor advance and explains why it is needed', () => {
     renderModal();
 
