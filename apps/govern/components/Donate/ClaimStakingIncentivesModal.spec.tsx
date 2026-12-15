@@ -65,13 +65,17 @@ const mockPlan: { current: ClaimPlan | null } = { current: null };
 const mockLoadError: { current: string | null } = { current: null };
 const AVAILABLE = { status: 'available', observed: { seq: 1, blockNumber: 100n } } as const;
 const mockAvailability: { current: StakingClaimAvailability } = { current: AVAILABLE };
+const mockUseAvailability = jest.fn();
 jest.mock('hooks/useStakingClaimAvailability', () => ({
   AVAILABILITY_POLL_MS: 15000,
-  useStakingClaimAvailability: () => ({
-    availability: mockAvailability.current,
-    checkNow: jest.fn(),
-    readCachedAvailability: jest.fn(),
-  }),
+  useStakingClaimAvailability: (args: unknown) => {
+    mockUseAvailability(args);
+    return {
+      availability: mockAvailability.current,
+      checkNow: jest.fn(),
+      readCachedAvailability: jest.fn(),
+    };
+  },
 }));
 jest.mock('hooks/useClaimableNomineeBatches', () => ({
   useClaimableNomineesBatches: () => ({
@@ -115,9 +119,17 @@ const renderModal = (claimState: Partial<ClaimState> = {}) => {
     };
   });
   const onClose = jest.fn();
-  render(<ClaimStakingIncentivesModal onClose={onClose} />);
+  const { rerender } = render(<ClaimStakingIncentivesModal onClose={onClose} />);
   const latestProps = () => renders[renders.length - 1];
-  return { latestProps, prepareClaimForStep, confirmPreparedClaim, discardPreparedClaim, onClose };
+  const rerenderModal = () => rerender(<ClaimStakingIncentivesModal onClose={onClose} />);
+  return {
+    latestProps,
+    prepareClaimForStep,
+    confirmPreparedClaim,
+    discardPreparedClaim,
+    onClose,
+    rerenderModal,
+  };
 };
 
 beforeEach(() => {
@@ -167,6 +179,39 @@ describe('<ClaimStakingIncentivesModal /> plan preview', () => {
     act(() => screen.getByRole('button', { name: CLAIM_BUTTON }).click());
     expect(prepareClaimForStep).toHaveBeenCalledWith(mockPlan.current?.steps[0]);
     expect(confirmPreparedClaim).not.toHaveBeenCalled();
+  });
+
+  it('polls availability while the modal is open', () => {
+    renderModal();
+    expect(mockUseAvailability).toHaveBeenCalledWith({ pollIntervalMs: 15000 });
+  });
+
+  it('explains an active pause and disables simulation', () => {
+    mockAvailability.current = {
+      status: 'paused',
+      reason: 'The Dispenser has paused staking incentives.',
+      observed: { seq: 1, blockNumber: 100n },
+    };
+    renderModal();
+    expect(screen.getByTestId('claim-availability-paused')).toHaveTextContent(
+      'The Dispenser has paused staking incentives.',
+    );
+    expect(screen.getByRole('button', { name: CLAIM_BUTTON })).toBeDisabled();
+  });
+
+  it('disables simulation when a pause arrives while the modal is open', () => {
+    const { rerenderModal } = renderModal();
+    expect(screen.getByRole('button', { name: CLAIM_BUTTON })).toBeEnabled();
+
+    mockAvailability.current = {
+      status: 'paused',
+      reason: 'Paused mid-flow.',
+      observed: { seq: 2, blockNumber: 101n },
+    };
+    rerenderModal();
+
+    expect(screen.getByRole('button', { name: CLAIM_BUTTON })).toBeDisabled();
+    expect(screen.getByTestId('claim-availability-paused')).toHaveTextContent('Paused mid-flow.');
   });
 
   it('explains an unverified pause read and disables simulation', () => {
@@ -313,6 +358,11 @@ describe('<ClaimStakingIncentivesModal /> notices and pending claims', () => {
       ['Failed to claim staking incentives (transaction 1)', 'Paused()'],
     ],
     [{ kind: 'wallet-rejected' }, notifyWarning, ['Claim cancelled in your wallet']],
+    [
+      { kind: 'unavailable', reason: 'Found just before the wallet.' },
+      notifyWarning,
+      ['Claim held', 'Found just before the wallet.'],
+    ],
     [
       { kind: 'confirmation-required' },
       notifyWarning,

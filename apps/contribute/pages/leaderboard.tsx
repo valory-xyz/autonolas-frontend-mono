@@ -6,10 +6,6 @@ import {
   getLeaderboardStaticProps,
 } from 'common-util/api/leaderboardSnapshot';
 
-/**
- * Both tables used to fill from the browser only, so the served HTML said "No data" twice.
- * Fetched in the shared snapshot instead; Redux takes over once the client refreshes.
- */
 export const getStaticProps = getLeaderboardStaticProps;
 
 const LeaderboardPage = ({ users, campaigns, snapshotGeneratedAt }: LeaderboardPageProps) => (

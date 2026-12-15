@@ -2,10 +2,12 @@ import { LoadingOutlined, TableOutlined, WalletOutlined } from '@ant-design/icon
 import { Button, Card as CardAntd, Flex, Spin, Statistic, Typography } from 'antd';
 import Image from 'next/image';
 import { useRouter } from 'next/router';
-import { Dispatch, SetStateAction, useMemo, useState, useEffect } from 'react';
+import { Dispatch, SetStateAction, useEffect, useMemo, useState } from 'react';
 import styled from 'styled-components';
 import { Allocation } from 'types';
 import { useAccount } from 'wagmi';
+
+import { COLOR } from 'libs/ui-theme/src';
 
 import { DAY_IN_SECONDS, WEEK_IN_SECONDS } from 'common-util/constants/time';
 import { LoginV2 } from 'components/Login';
@@ -15,7 +17,6 @@ import { useAppSelector } from 'store/index';
 import { useThresholdData } from '../../Donate/hooks';
 import { EditVotes } from '../EditVotes';
 import { Votes } from './Votes';
-import { COLOR } from 'libs/ui-theme/src';
 
 const { Title, Paragraph, Text } = Typography;
 const { Countdown: CountdownAntd } = Statistic;
@@ -133,8 +134,8 @@ export const MyVotingWeight = ({
     }
 
     if (!isUserVotesLoading) {
-      // If the user added something for voting, show edit mode
-      if (isUpdating && allocations.length !== 0) {
+      // Keep editing when the final staking allocation is removed so it can roll over.
+      if (isUpdating && (allocations.length !== 0 || Object.keys(userVotes).length > 0)) {
         return (
           <EditVotes
             allocations={allocations}

@@ -9,10 +9,9 @@ import {
   Steps,
   Typography,
 } from 'antd';
-import { AbiCoder, ZeroAddress, isAddress } from 'ethers';
+import { ZeroAddress, isAddress } from 'ethers';
 import Link from 'next/link';
 import { useEffect, useMemo, useState } from 'react';
-import { useDispatch } from 'react-redux';
 import { Address, getAddress } from 'viem';
 import { base, mainnet } from 'viem/chains';
 import { DISCORD_CREATE_TICKET_URL } from 'libs/util-constants/src';
@@ -22,14 +21,11 @@ import { areAddressesEqual, notifyError } from 'libs/util-functions/src';
 
 import {
   CONTRIBUTE_MANAGER_ADDRESS_BASE,
-  CONTRIBUTORS_V2_ABI,
   CONTRIBUTORS_V2_ADDRESS_BASE,
   SERVICE_REGISTRY_L2_ABI,
   SERVICE_REGISTRY_L2_ADDRESS_BASE,
 } from 'common-util/AbiAndAddresses';
-import { updateUserStakingData } from 'common-util/api';
 import { ethersToWei, getAddressFromBytes32, truncateAddress } from 'common-util/functions';
-import { updateLeaderboardUser } from 'store/setup';
 import { LeaderboardUser } from 'store/types';
 import {
   GOVERN_APP_URL,
@@ -138,8 +134,6 @@ const SetUpAndStake = ({
   const [contract, setContract] = useState<Address | null>(null);
   const [multisig, setMultisig] = useState(multisigAddress);
 
-  const dispatch = useDispatch();
-
   const { chainId, address: account } = useAccount();
   const { switchChainAsync, switchChain } = useSwitchChain();
 
@@ -161,27 +155,11 @@ const SetUpAndStake = ({
   }, [serviceInfo]);
 
   useEffect(() => {
-    // In case the service info wasn't written to DB, but the service was created,
-    // try writing it again
-    if (
-      attributeId &&
-      serviceInfo &&
-      !areAddressesEqual(serviceInfo.multisig, ZeroAddress) &&
-      !multisigAddress
-    ) {
-      updateUserStakingData({
-        attributeId,
-        multisig: serviceInfo.multisig,
-        serviceId: Number(serviceInfo.serviceId),
-      }).then((updatedAgent) => {
-        if (updatedAgent) {
-          dispatch(updateLeaderboardUser(updatedAgent));
-        }
-
-        setMultisig(serviceInfo.multisig);
-      });
+    // The service was created, so show its multisig
+    if (serviceInfo && !areAddressesEqual(serviceInfo.multisig, ZeroAddress) && !multisigAddress) {
+      setMultisig(serviceInfo.multisig);
     }
-  }, [serviceInfo, multisigAddress, twitterId, attributeId, dispatch]);
+  }, [serviceInfo, multisigAddress]);
 
   const handleSelectContract = (e: RadioChangeEvent) => {
     setContract(e.target.value);
@@ -237,28 +215,8 @@ const SetUpAndStake = ({
       const logs = result.logs;
       const createdAndStakedEvent = logs[logs.length - 1];
 
-      // get all non-indexed inputs of CreatedAndStaked event
-      const abiInputs =
-        CONTRIBUTORS_V2_ABI.find(
-          (item) => 'name' in item && item.name === 'CreatedAndStaked',
-        )?.inputs.filter((item) => 'indexed' in item && !item.indexed) || [];
-      // decode event data
-      const decodedData = AbiCoder.defaultAbiCoder().decode(
-        abiInputs.map((item) => item.type),
-        createdAndStakedEvent.data,
-      );
-      // get serviceId from the decoded data
-      const serviceId = Number(
-        decodedData[abiInputs.findIndex((item) => item.name === 'serviceId')],
-      );
       // get multisig address from event topics
       const multisig = getAddressFromBytes32(createdAndStakedEvent.topics[3] as string);
-
-      // write multisig and serviceId to agent DB
-      const updatedAgent = await updateUserStakingData({ attributeId, multisig, serviceId });
-      if (updatedAgent) {
-        dispatch(updateLeaderboardUser(updatedAgent));
-      }
 
       setMultisig(multisig);
       onNextStep();

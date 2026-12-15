@@ -7,7 +7,6 @@ import { useEffect, useState } from 'react';
 import { useDispatch } from 'react-redux';
 
 import { LogoSvg } from 'components/SVGs/logo';
-import { useFetchApplicationData } from 'common-util/hooks/useFetchApplicationData';
 import { useIsMounted } from 'common-util/hooks/useIsMounted';
 import Login from 'components/Login';
 import { setIsVerified, useAppSelector } from 'store/setup';
@@ -42,8 +41,6 @@ export const Layout = ({ children }: { children: React.ReactNode }) => {
   const dispatch = useDispatch();
   const account = useAppSelector((state) => get(state, 'setup.account'));
   const chainId = useAppSelector((state) => get(state, 'setup.chainId'));
-
-  useFetchApplicationData();
 
   /**
    * fetch if wallet is verified on page load

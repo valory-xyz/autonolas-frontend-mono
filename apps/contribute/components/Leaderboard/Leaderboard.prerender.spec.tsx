@@ -6,14 +6,10 @@ import { Campaign } from 'types/moduleDetails';
 
 import { Leaderboard } from './index';
 
-// What the server render and the first client render both see: nothing fetched yet. Importing
-// the real store would pull in wagmi, which this app's jest is not configured to transform.
+// The only store field the leaderboard reads. Importing the real store would pull in wagmi,
+// which this app's jest is not configured to transform.
 const EMPTY_SETUP = {
   isVerified: false,
-  leaderboard: [],
-  isLeaderboardLoading: true,
-  moduleDetails: null,
-  isModuleDetailsLoading: true,
 };
 
 // `common-util/functions` imports viem for a type, which is enough to drag wagmi's ESM in. The two

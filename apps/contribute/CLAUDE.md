@@ -9,7 +9,7 @@ Guidance for working on the **Contribute** app in this repo.
 
 ## Purpose
 
-Contribute to Olas: staking, contributions, and profile. Integrates with a **backend API**, **Discord** verification, **PFP** service, and **AFMDB**. Users connect a wallet, stake, and manage contribution-related data.
+Contribute to Olas: staking, contributions, and profile. Integrates with a **backend API**, **Discord** verification and the **PFP** service. Users connect a wallet, stake, and manage contribution-related data.
 
 ## Port
 
@@ -26,8 +26,6 @@ Contribute to Olas: staking, contributions, and profile. Integrates with a **bac
 - **Backend**: `NEXT_PUBLIC_BACKEND_URL`
 - **PFP**: `NEXT_PUBLIC_PFP_URL`
 - **Discord**: `NEXT_PUBLIC_DISCORD_VERIFICATION_ADDRESS`
-- **AFMDB**: `NEXT_PUBLIC_AFMDB_URL`
-- **Agent DB** (server-side): `AGENT_DB_WALLET_PRIVATE_KEY`, `AGENT_TYPE_ID`, `ATTRIBUTE_ID_MAPPING`
 - RPCs and Wallet Project ID for RainbowKit / WalletConnect.
 
 ## Structure
@@ -46,17 +44,10 @@ Contribute to Olas: staking, contributions, and profile. Integrates with a **bac
 
 ## Rendering
 
-- `/` and `/leaderboard` render the same tables and share one snapshot,
-  `common-util/api/leaderboardSnapshot.ts` (hourly ISR via `createSnapshotGetStaticProps`). Do
-  not move either back to `getServerSideProps`: that ran a function and re-rendered every row
-  on each visit, behind a `no-store` response.
-- `/profile/[id]` is ISR with `fallback: 'blocking'`. It 404s wallets that are not on the
-  leaderboard, so any address is not an indexable URL — but on a short window, because
-  `toLeaderboardUsers` filters zero-point wallets and a new wallet must stop 404ing as soon as
-  its first points land.
-- All three read through `fetchLeaderboardData`, which holds one result for a minute across
-  every page and API route on a warm instance. AFMDB's `values` endpoint has no ORDER BY, so it
-  reads the attribute in one query rather than paging — see the note there before changing it.
+- `/` and `/leaderboard` render the same tables from one set of static props,
+  `common-util/api/leaderboardSnapshot.ts`.
+- `/profile/[id]` is static with `fallback: 'blocking'`; non-checksummed addresses redirect to
+  the checksummed URL.
 
 ## Notes
 

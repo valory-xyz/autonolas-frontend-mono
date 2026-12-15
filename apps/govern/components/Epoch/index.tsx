@@ -19,7 +19,10 @@ import { EpochCheckpointRow, EpochStatus } from './styles';
 const { Title, Paragraph, Text } = Typography;
 
 // Disable if the "Start new epoch" button should be shown
-const isStartNewEpochShown = true;
+const isStartNewEpochShown = false;
+
+// Set to true to temporarily disable the "Start new epoch" button
+const isStartNewEpochDisabled = false;
 
 const StyledMain = styled.main`
   display: flex;
@@ -123,7 +126,9 @@ export const EpochPage = ({ initialEpochData }: EpochPageProps) => {
               size="large"
               type="primary"
               loading={isCheckpointLoading}
-              disabled={!account || isDataLoading || isExpectedEndTimeInFuture}
+              disabled={
+                !account || isDataLoading || isExpectedEndTimeInFuture || isStartNewEpochDisabled
+              }
               onClick={onCheckpoint}
             >
               Start new epoch

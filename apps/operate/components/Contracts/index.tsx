@@ -2,7 +2,7 @@ import { DownOutlined, RightOutlined, SearchOutlined } from '@ant-design/icons';
 import { Alert, Button, Flex, Input, Select, Table, Tag, Typography } from 'antd';
 import { ColumnsType } from 'antd/es/table';
 import Image from 'next/image';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { AvailableOn, StakingContract } from 'types';
 
 import { Caption, TextWithTooltip } from 'libs/ui-components/src';
@@ -245,27 +245,11 @@ export const ContractsPage = ({
 }: ContractsPageProps) => {
   const { contracts: liveContracts, isLoading } = useStakingContractsList();
 
-  // The client refetches everything on mount; until it resolves, keep showing the pre-rendered
-  // snapshot rather than an empty table. Set from an effect, which never runs during the server
-  // render and runs only after the first client render, so that first render still uses the
-  // snapshot and matches the server markup exactly.
-  //
-  // We only treat the client as settled once loading has actually been observed to start and
-  // then finish. `isLoading` ORs several flags that begin false and are only set inside effects
-  // (blocks, subgraph), so there can be a render — after nominees resolve but before those
-  // effects fire — where everything reads false while no data exists yet. Settling on that would
-  // drop the snapshot permanently and flash an empty table.
-  const hasStartedLoading = useRef(false);
-  const [hasClientSettled, setHasClientSettled] = useState(false);
-  useEffect(() => {
-    if (isLoading) {
-      hasStartedLoading.current = true;
-    } else if (hasStartedLoading.current) {
-      setHasClientSettled(true);
-    }
-  }, [isLoading]);
-
-  const contracts = hasClientSettled || liveContracts.length > 0 ? liveContracts : initialContracts;
+  // Show the pre-rendered snapshot whenever the whole live list is empty: while the client is
+  // still loading, and if the live reads settle with nothing at all (e.g. a chain missing from
+  // the wagmi config). This only covers the whole-list case; a single row whose live reads fail
+  // still renders with zeroed values, as before.
+  const contracts = liveContracts.length > 0 ? liveContracts : initialContracts;
 
   const [activeTab, setActiveTab] = useState<string>(TAB_LIVE);
   const [searchQuery, setSearchQuery] = useState('');

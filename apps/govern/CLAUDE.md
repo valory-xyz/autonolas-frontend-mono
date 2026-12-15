@@ -94,6 +94,24 @@ Staking incentives are claimed via the `Dispenser.claimStakingIncentivesBatch` c
 - A send records `expected` (window and return) in `pendingRetains`, persisted across reloads. The receipt, immediate or late, is **reconciled**: the `Retained` amount and the re-read cursor are compared with `expected` (`matches`).
 - Closing the modal cancels an in-progress preparation. Once a wallet request goes out, receipt handling continues. Pending hashes block further sends even if the cursor advances.
 
+### Pause handling (Dispenser)
+
+The Dispenser (`DISPENSER.addresses[1]`) applies the following pause rules. Govern checks staking claim availability in `common-util/functions/dispenser-availability.ts`.
+
+- Staking claims (`claimStakingIncentivesBatch`, and the single-target `claimStakingIncentives`) revert while `Dispenser.paused()` is `StakingIncentivesPaused` (2) or `AllPaused` (3).
+- Developer reward claims (`claimOwnerIncentives`) revert while it is `DevIncentivesPaused` (1) or `AllPaused` (3). Govern does not expose them; Build and Marketplace do.
+- Every claim also reverts while the Treasury the Dispenser points to (`Dispenser.treasury()`, read on chain, not the `TREASURY` constant) has `paused() == 2` (1 is unpaused).
+- `retain()` has no pause check.
+
+`checkStakingClaimAvailability` never throws: a failed read, or a value outside the known ranges, is `unverified`, shown as "Unable to verify availability". It is never treated as available.
+
+`readPauseReadings` reads `Dispenser.paused()`, `Dispenser.treasury()` and that Treasury's `paused()` at one block (`getBlock` first, then every read with `blockNumber`), so the Treasury flag always belongs to the Treasury bound at that block. Each result carries `observed` (`seq`, assigned when the check starts, plus the block read). `isNewerObservation` orders results by block when both have one, else by start order.
+
+- `hooks/useStakingClaimAvailability.ts` — react-query wrapper (one shared query key). The open button reads it once (and on window focus); the modal polls every `AVAILABILITY_POLL_MS` so a pause that lands while it is open disables the claim. The query's cache write and `recordAvailability` (used for the pre-wallet result) both keep the newest observation, so a slow, older poll never overwrites a newer paused or unverified result.
+- `components/Donate/ClaimAvailabilityAlert.tsx` — explains why the claim is disabled (paused, with the cause; or unverified).
+- `useClaimStakingIncentivesBatch` checks availability before simulating, and again in the final validation under the wallet lock (at the same latest block as the cursor check). A paused or unverified result, or a newer non-available result in the shared query, reports an `unavailable` notice ("Claim held") instead of opening the wallet. Closing the modal drops any preparation in flight.
+- Tests: `common-util/functions/dispenser-availability.spec.ts`, `hooks/useStakingClaimAvailability.spec.tsx`, `hooks/useClaimStakingIncentivesBatch.spec.tsx`, `components/Donate/ClaimStakingIncentivesModal.spec.tsx`, `components/Donate/ClaimStakingIncentives.spec.tsx`.
+
 ### Arbitrum Bridge Payload (Orbit chains)
 
 Unlike other L2 chains (which use `0x` bridge payload and zero value), chains served by `ArbitrumDepositProcessorL1` — Arbitrum One (42161) and Robinhood Chain (4663, an Arbitrum Orbit rollup) — require a proper bridge payload and ETH value for L1→L2 message passing via retryable tickets. `ORBIT_CHAIN_IDS` / `isOrbitChainId` in `common-util/functions/arbitrum-bridge.ts` is the list; `quoteChainClaims` estimates one payload per Orbit chain that sends a message.
