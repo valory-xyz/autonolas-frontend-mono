@@ -311,14 +311,6 @@ describe('<ClaimStakingIncentivesModal /> notices and pending claims', () => {
       ],
     ],
     [
-      { kind: 'quote-changed' },
-      notifyWarning,
-      [
-        'The simulation did not match the preview',
-        'Nothing was sent. The plan has been recalculated; review it and claim again.',
-      ],
-    ],
-    [
       { kind: 'nothing-to-claim' },
       notifyWarning,
       ['These incentives were already claimed. Nothing is left to claim.'],

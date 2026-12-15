@@ -59,12 +59,6 @@ const notifyClaimNotice = (notice: ClaimNotice, batchNumber: number) => {
         'Nothing was sent. Review the changes and confirm again.',
       );
       return;
-    case 'quote-changed':
-      notifyWarning(
-        'The simulation did not match the preview',
-        'Nothing was sent. The plan has been recalculated; review it and claim again.',
-      );
-      return;
     case 'claims-changed':
       notifyWarning(
         'Claims changed while preparing the transaction',

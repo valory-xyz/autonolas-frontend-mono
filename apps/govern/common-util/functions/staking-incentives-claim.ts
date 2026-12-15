@@ -59,7 +59,6 @@ export type ClaimError =
   | { kind: 'nothing-to-claim' }
   | { kind: 'wallet-rejected' }
   | { kind: 'reverted-after-simulation' }
-  | { kind: 'quote-changed' }
   | { kind: 'confirmation-required' }
   | { kind: 'rpc-unavailable' | 'contract-reverted' | 'other'; message: string };
 
