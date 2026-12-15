@@ -9,7 +9,6 @@ import { createRes } from '../helpers';
 jest.mock('../../../utils', () => ({
   ...jest.requireActual('../../../utils/cors'),
   ...jest.requireActual('../../../utils/zendesk'),
-  getZendeskRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
 }));
 
 const fetchMock = jest.fn();
@@ -30,11 +29,84 @@ const ticket = (overrides: Record<string, unknown> = {}) => ({
   ...overrides,
 });
 
+const sentRequest = () => {
+  const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+  return { url, headers: init.headers as Headers, body: JSON.parse(init.body as string) };
+};
+
 describe('POST /api/zendesk/create-ticket', () => {
   beforeEach(() => {
     fetchMock.mockReset();
-    fetchMock.mockResolvedValue({ ok: true, json: async () => ({ ticket: { id: 1 } }) });
+    fetchMock.mockResolvedValue({ ok: true, json: async () => ({ request: { id: 1 } }) });
     global.fetch = fetchMock as unknown as typeof fetch;
+  });
+
+  it('files an anonymous request, without credentials, so Zendesk asks the sender to confirm', async () => {
+    const res = await call(ticket({ uploadTokens: ['token-1'] }));
+
+    expect(res.statusCode).toBe(200);
+    const { url, headers, body } = sentRequest();
+    expect(url).toMatch(/\/api\/v2\/requests\.json$/);
+    expect(headers.get('Authorization')).toBeNull();
+    expect(body).toEqual({
+      request: {
+        requester: { name: 'user', email: 'user@example.com' },
+        subject: 'Agent will not start',
+        comment: { body: 'It stops after funding.', uploads: ['token-1'] },
+      },
+    });
+  });
+
+  it('ignores tags and other fields the caller sends', async () => {
+    await call(ticket({ tags: ['urgent'], priority: 'urgent', uploadTokens: ['ok', 7] }));
+
+    const { request } = sentRequest().body;
+    expect(request).not.toHaveProperty('tags');
+    expect(request).not.toHaveProperty('priority');
+    expect(request.comment.uploads).toEqual(['ok']);
+  });
+
+  it.each([
+    ['an accepted request', { request: { id: 42 } }],
+    ['a request held for email confirmation', { suspended_ticket: { id: 42 } }],
+  ])('answers with ticket.id for %s, which installed Pearl versions read', async (_, data) => {
+    fetchMock.mockResolvedValue({ ok: true, json: async () => data });
+
+    const res = await call(ticket());
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toEqual({ ticket: { id: 42 } });
+  });
+
+  it('fails when Zendesk accepts the request but returns no id', async () => {
+    fetchMock.mockResolvedValue({ ok: true, json: async () => ({}) });
+
+    const res = await call(ticket());
+
+    expect(res.statusCode).toBe(502);
+    expect(res.body).toEqual({ error: 'Failed to create ticket' });
+  });
+
+  it('passes on the status of a Zendesk error', async () => {
+    fetchMock.mockResolvedValue({
+      ok: false,
+      status: 429,
+      statusText: 'Too Many Requests',
+      text: async () => '',
+    });
+
+    const res = await call(ticket());
+
+    expect(res.statusCode).toBe(429);
+    expect(res.body).toEqual({ error: 'Failed to create ticket' });
+  });
+
+  it('refuses a non-string email without calling Zendesk', async () => {
+    const res = await call(ticket({ email: ['user@example.com'] }));
+
+    expect(res.statusCode).toBe(400);
+    expect(res.body).toEqual({ error: 'Bad request', message: 'Email must be text' });
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('creates a ticket with a subject of exactly 100 and a description of exactly 2,000 characters', async () => {

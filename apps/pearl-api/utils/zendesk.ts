@@ -1,55 +1,55 @@
-import {
-  ZENDESK_CONFIG,
-  ZENDESK_DESCRIPTION_MAX_CHARS,
-  ZENDESK_SUBJECT_MAX_CHARS,
-} from '../constants';
+import { ZENDESK_DESCRIPTION_MAX_CHARS, ZENDESK_SUBJECT_MAX_CHARS } from '../constants';
+import type { ZendeskCreateRequestResponse } from '../types';
 
+/**
+ * Headers for Zendesk's end-user endpoints. There is deliberately no `Authorization` header:
+ * requests and uploads go to Zendesk as anonymous end-user calls, so Zendesk holds each request
+ * until the sender confirms their email address.
+ */
 export const getZendeskRequestHeaders = (contentType: string = 'application/json') => {
-  if (!ZENDESK_CONFIG.API_EMAIL || !ZENDESK_CONFIG.API_TOKEN) {
-    throw new Error('Zendesk API credentials are not set');
-  }
-
-  const auth = Buffer.from(
-    `${ZENDESK_CONFIG.API_EMAIL}/token:${ZENDESK_CONFIG.API_TOKEN}`,
-  ).toString('base64');
-
   const headers = new Headers();
   headers.set('Content-Type', contentType);
-  headers.set('Authorization', `Basic ${auth}`);
   headers.set('Accept', 'application/json');
   return headers;
 };
 
-type GenerateZendeskTicketInfoParams = {
-  email?: string;
+type GenerateZendeskRequestInfoParams = {
+  email: string;
   subject: string;
   description: string;
-  uploadTokens?: string[];
-  tags?: string[];
+  uploadTokens?: unknown;
 };
 
-export const generateZendeskTicketInfo = ({
+/** The body of an anonymous `POST /api/v2/requests`. Zendesk requires `requester.name`. */
+export const generateZendeskRequestInfo = ({
   email,
   subject,
   description,
   uploadTokens,
-  tags,
-}: GenerateZendeskTicketInfoParams) => {
+}: GenerateZendeskRequestInfoParams) => {
+  const uploads = Array.isArray(uploadTokens)
+    ? uploadTokens.filter((token): token is string => typeof token === 'string')
+    : [];
+
   return {
-    ticket: {
+    request: {
+      requester: {
+        name: email.split('@')[0] || email,
+        email,
+      },
       subject,
       comment: {
         body: description,
-        uploads: uploadTokens || [],
+        uploads,
       },
-      requester: {
-        email,
-        name: email ? email.split('@')[0] : undefined,
-      },
-      priority: 'normal',
-      tags,
     },
   };
+};
+
+/** The id to show the user, from either shape Zendesk answers with, or null when there is none. */
+export const getZendeskRequestId = (data: ZendeskCreateRequestResponse | null): number | null => {
+  const id = data?.request?.id ?? data?.suspended_ticket?.id;
+  return typeof id === 'number' && Number.isInteger(id) && id > 0 ? id : null;
 };
 
 export const isValidFileType = (contentType: string, fileName: string): boolean => {

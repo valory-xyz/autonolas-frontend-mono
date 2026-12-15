@@ -23,7 +23,9 @@ Guidance for working on the **Pearl API** app in this repo.
   backup-wallet setup and recovery. `GET /api/web3auth/status` returns `{ enabled }` for Pearl.
 - **CORS**: no env var. `utils/cors.ts` hardcodes an allowlist of `http://localhost:*` and
   `http://127.0.0.1:*` origins, which is what lets Pearl's Electron renderer call these routes.
-- **Zendesk**: `ZENDESK_SUBDOMAIN`, `ZENDESK_API_TOKEN`, `ZENDESK_API_EMAIL` (see root `.env.example`)
+- **Zendesk**: `ZENDESK_SUBDOMAIN` only (see root `.env.example`). The Zendesk routes hold no
+  credentials: they file anonymous end-user requests and uploads, so Zendesk asks each sender to
+  confirm their email before the request becomes a ticket.
 - **Achievements Blob store** (public): `BLOB_READ_WRITE_TOKEN`, resolved by the SDK from the
   environment.
 - **Achievement card data**: `NEXT_PUBLIC_OLAS_POLYMARKET_AGENTS_SQUID_URL` (Polystrat bets, the

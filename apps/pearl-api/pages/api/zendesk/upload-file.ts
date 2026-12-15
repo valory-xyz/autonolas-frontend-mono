@@ -8,6 +8,7 @@ import {
   setCorsHeaders,
 } from '../../../utils';
 
+// Uploaded anonymously, like the request the token is attached to (see `getZendeskRequestHeaders`).
 const API_URL = `${ZENDESK_BASE_URL}/api/v2/uploads.json`;
 
 type RequestBody = {
