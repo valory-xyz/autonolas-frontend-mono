@@ -12,6 +12,10 @@ describe('generateZendeskTicketInfo', () => {
       typeof generateZendeskTicketInfo
     >[0];
 
-    expect(generateZendeskTicketInfo(params).ticket.tags).toEqual(['pearl', 'support', 'pearl-api']);
+    expect(generateZendeskTicketInfo(params).ticket.tags).toEqual([
+      'pearl',
+      'support',
+      'pearl-api',
+    ]);
   });
 });

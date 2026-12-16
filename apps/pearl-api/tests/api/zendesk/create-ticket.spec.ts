@@ -129,7 +129,10 @@ describe('POST /api/zendesk/create-ticket', () => {
       const res = await call(ticket({ email: 'someone@nope.invalid' }));
 
       expect(res.statusCode).toBe(400);
-      expect(res.body).toEqual({ error: 'Bad request', message: 'Email domain cannot receive mail' });
+      expect(res.body).toEqual({
+        error: 'Bad request',
+        message: 'Email domain cannot receive mail',
+      });
       expect(fetchMock).not.toHaveBeenCalled();
       expect(receivesMail).toHaveBeenCalledWith('someone@nope.invalid');
       expect(warn).toHaveBeenCalledWith(expect.any(String), 'nope.invalid');

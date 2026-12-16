@@ -22,7 +22,11 @@ const domainReceivesMail = async (domain: string) => {
   } catch (error) {
     if (!isNoRecordError(error)) {
       // Refused like a bad domain, but logged apart: a resolver outage refuses every ticket.
-      console.error('Email domain MX lookup failed:', domain, (error as NodeJS.ErrnoException).code);
+      console.error(
+        'Email domain MX lookup failed:',
+        domain,
+        (error as NodeJS.ErrnoException).code,
+      );
       return false;
     }
   }
@@ -34,7 +38,12 @@ const domainReceivesMail = async (domain: string) => {
 export const emailDomain = (email: unknown) => {
   if (typeof email !== 'string') return '';
   const at = email.lastIndexOf('@');
-  return at === -1 ? '' : email.slice(at + 1).trim().toLowerCase();
+  return at === -1
+    ? ''
+    : email
+        .slice(at + 1)
+        .trim()
+        .toLowerCase();
 };
 
 /** Fails closed: a malformed address, a DNS error or no answer within `timeoutMs` all answer false. */
@@ -58,4 +67,3 @@ export const emailDomainReceivesMail = async (
     clearTimeout(timer);
   }
 };
-
