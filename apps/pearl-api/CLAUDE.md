@@ -48,6 +48,43 @@ Guidance for working on the **Pearl API** app in this repo.
 - Test: `yarn nx test pearl-api`
 - Lint: `yarn nx lint pearl-api`
 
+## Support tickets (PSA-58)
+
+`POST /api/zendesk/create-ticket` is public, so anyone can put a ticket in front of PSA's support
+agents. Two code checks and two Vercel rules limit that.
+
+- **Mail-domain check.** After the field validation and before any Zendesk call,
+  `utils/emailDomain.ts` resolves the email's domain: MX, falling back to A/AAAA. No record, a null
+  MX, a DNS error, or no answer within 5 s (MX and fallback together) answers `400` with
+  `Email domain cannot receive mail`. It fails closed on purpose. Only the domain is ever logged.
+  The module is not in the `utils` barrel: it imports `node:dns`, which breaks the client bundle.
+- **Tags are fixed.** Every ticket gets exactly `TICKET_TAGS` (`pearl`, `support`, `pearl-api`).
+  The request's `tags` field is still accepted, so older Pearl builds keep working, but ignored:
+  PSA routes on tags (e.g. `cs_person_requested`, `cs_held_*`), so a caller must not set them.
+
+**Configure in the Vercel dashboard** (not in this repo; Enterprise plan, the only one with a 1 h
+window). From Vercel's [WAF Rate Limiting](https://vercel.com/docs/vercel-firewall/vercel-waf/rate-limiting)
+docs, for the `pearl-api` project:
+
+1. Open the `pearl-api` project in the Vercel dashboard, then **Firewall** in the sidebar.
+2. Select **Configure** (top right), then **+ New Rule**.
+3. Name it `pearl-api create-ticket rate limit`.
+4. Under **Configure**, add the condition **Request Path** · **Equals** · `/api/zendesk/create-ticket`.
+5. For **Then**, select **Rate Limit**; on the first rate-limit rule, review the **Rate Limiting
+   Pricing** dialog and select **Continue**.
+6. Select **Fixed Window**; set **Time Window** to 1 hour and **Request Limit** to `5`.
+7. Select the key **IP**.
+8. Keep the action **Too Many Requests (429)**.
+9. Select **Save Rule**.
+10. Repeat steps 2–9 for `pearl-api upload-file rate limit`: path `/api/zendesk/upload-file`,
+    1 hour, limit `25`.
+11. Delete the existing `block-zendesk-spam` rule.
+12. Select **Review Changes**, check the three changes, then **Publish**.
+13. Check: on the Firewall overview, pick each rule in the traffic grouping drop-down and confirm
+    it matches requests to its path.
+
+Counters are per region, so one IP sending from several regions can exceed a limit.
+
 ## Achievements (winning cards)
 
 Pearl posts `generate-image?agent&type&id` for the winning card sharing image. Predict reads
