@@ -8,6 +8,8 @@ import {
   getZendeskRequestHeaders,
   setCorsHeaders,
 } from '../../../utils';
+// Not in the utils barrel: it imports node:dns, and the barrel reaches the client bundle.
+import { emailDomain, emailDomainReceivesMail } from '../../../utils/emailDomain';
 
 const API_URL = `${ZENDESK_BASE_URL}/api/v2/tickets.json`;
 
@@ -16,6 +18,7 @@ type RequestBody = {
   subject: string;
   description: string;
   uploadTokens?: string[];
+  /** Accepted so older Pearl builds that send it keep working; ignored (see `TICKET_TAGS`). */
   tags?: string[];
 };
 
@@ -34,7 +37,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   }
 
   try {
-    const { email, subject, description, uploadTokens, tags } = req.body as RequestBody;
+    const { email, subject, description, uploadTokens } = req.body as RequestBody;
 
     if (!email || !subject || !description) {
       return res
@@ -47,13 +50,19 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       return res.status(400).json({ error: 'Bad request', message: fieldError });
     }
 
+    if (!(await emailDomainReceivesMail(email))) {
+      console.warn('Ticket refused, email domain cannot receive mail:', emailDomain(email));
+      return res
+        .status(400)
+        .json({ error: 'Bad request', message: 'Email domain cannot receive mail' });
+    }
+
     const headers = getZendeskRequestHeaders();
     const ticketInfo = generateZendeskTicketInfo({
       email,
       subject,
       description,
       uploadTokens,
-      tags,
     });
     const response = await fetch(API_URL, {
       method: 'POST',
