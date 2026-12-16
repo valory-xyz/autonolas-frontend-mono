@@ -103,36 +103,22 @@ describe('emailDomainReceivesMail', () => {
     );
   });
 
-  it('refuses when the lookup takes longer than the given timeout, and no sooner', async () => {
+  it.each([
+    ['the given timeout', 1_000, 1_000],
+    ['5 s by default', undefined, 5_000],
+  ])('refuses after %s, and no sooner', async (_, timeoutMs, waitMs) => {
     jest.useFakeTimers();
     try {
       mx.mockReturnValue(new Promise(() => undefined));
       const pending = Symbol('pending');
 
-      const result = emailDomainReceivesMail('user@example.com', 1_000);
-      await jest.advanceTimersByTimeAsync(999);
+      const result = emailDomainReceivesMail('user@example.com', timeoutMs);
+      await jest.advanceTimersByTimeAsync(waitMs - 1);
       await expect(Promise.race([result, Promise.resolve(pending)])).resolves.toBe(pending);
       await jest.advanceTimersByTimeAsync(1);
 
       await expect(result).resolves.toBe(false);
       expect(console.error).toHaveBeenCalledWith('Email domain lookup timed out:', 'example.com');
-    } finally {
-      jest.useRealTimers();
-    }
-  });
-
-  it('waits 5 s by default, and no longer', async () => {
-    jest.useFakeTimers();
-    try {
-      mx.mockReturnValue(new Promise(() => undefined));
-      const pending = Symbol('pending');
-
-      const result = emailDomainReceivesMail('user@example.com');
-      await jest.advanceTimersByTimeAsync(4_999);
-      await expect(Promise.race([result, Promise.resolve(pending)])).resolves.toBe(pending);
-      await jest.advanceTimersByTimeAsync(1);
-
-      await expect(result).resolves.toBe(false);
     } finally {
       jest.useRealTimers();
     }
