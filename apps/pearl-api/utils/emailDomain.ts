@@ -59,7 +59,7 @@ export const emailDomain = (email: unknown) => {
     .toLowerCase();
   const domain = domainToASCII(raw);
   // IDNA drops or folds some characters: refuse unless the checked name is the one Zendesk gets.
-  if (domainToUnicode(domain) !== raw.normalize('NFC')) return '';
+  if (domain !== raw && domainToUnicode(domain) !== raw.normalize('NFC')) return '';
   return HOSTNAME_PATTERN.test(domain) ? domain : '';
 };
 

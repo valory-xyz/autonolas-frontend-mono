@@ -158,8 +158,9 @@ const nameOfLength = (length: number) => {
   const labels: string[] = [];
   let left = length;
   while (left > 63) {
-    labels.push('a'.repeat(Math.min(63, left - 2)));
-    left -= labels[labels.length - 1].length + 1;
+    const label = 'a'.repeat(Math.min(63, left - 2));
+    labels.push(label);
+    left -= label.length + 1;
   }
   labels.push('b'.repeat(left));
   return labels.join('.');
@@ -180,6 +181,13 @@ describe('emailDomain', () => {
 
   it('gives an internationalised domain in ASCII form', () => {
     expect(emailDomain('user@Bücher.example')).toBe('xn--bcher-kva.example');
+  });
+
+  it.each([
+    ['already in punycode', 'user@xn--bcher-kva.example'],
+    ['in decomposed Unicode', 'user@bu\u0308cher.example'],
+  ])('keeps a domain %s', (_, email) => {
+    expect(emailDomain(email)).toBe('xn--bcher-kva.example');
   });
 
   it.each([
