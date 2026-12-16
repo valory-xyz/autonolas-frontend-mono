@@ -96,17 +96,26 @@ describe('emailDomainReceivesMail', () => {
 
     await expect(emailDomainReceivesMail('user@example.com')).resolves.toBe(false);
     expect(a).not.toHaveBeenCalled();
+    expect(console.error).toHaveBeenCalledWith(
+      'Email domain MX lookup failed:',
+      'example.com',
+      'ESERVFAIL',
+    );
   });
 
-  it('refuses when the lookup takes longer than the timeout', async () => {
+  it('refuses when the lookup takes longer than the given timeout, and no sooner', async () => {
     jest.useFakeTimers();
     try {
       mx.mockReturnValue(new Promise(() => undefined));
+      const pending = Symbol('pending');
 
-      const result = emailDomainReceivesMail('user@example.com', 5_000);
-      jest.advanceTimersByTime(5_000);
+      const result = emailDomainReceivesMail('user@example.com', 1_000);
+      await jest.advanceTimersByTimeAsync(999);
+      await expect(Promise.race([result, Promise.resolve(pending)])).resolves.toBe(pending);
+      await jest.advanceTimersByTimeAsync(1);
 
       await expect(result).resolves.toBe(false);
+      expect(console.error).toHaveBeenCalledWith('Email domain lookup timed out:', 'example.com');
     } finally {
       jest.useRealTimers();
     }
@@ -135,8 +144,8 @@ describe('emailDomainReceivesMail', () => {
       a.mockReturnValue(new Promise(() => undefined));
       aaaa.mockReturnValue(new Promise(() => undefined));
 
-      const result = emailDomainReceivesMail('user@example.com', 5_000);
-      jest.advanceTimersByTime(5_000);
+      const result = emailDomainReceivesMail('user@example.com', 1_000);
+      jest.advanceTimersByTime(1_000);
 
       await expect(result).resolves.toBe(false);
     } finally {
@@ -193,6 +202,8 @@ describe('emailDomain', () => {
   it.each([
     ['a newline', 'user@gm\nail.com'],
     ['a tab', 'user@gm\tail.com'],
+    ['trailing whitespace', 'user@example.com\t'],
+    ['a trailing no-break space', 'user@example.com\u00a0'],
     ['a zero-width space', 'user@gm\u200bail.com'],
     ['a variation selector', 'user@gm\ufe0fail.com'],
     ['a combining grapheme joiner', 'user@gm\u034fail.com'],

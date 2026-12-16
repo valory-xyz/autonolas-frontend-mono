@@ -53,10 +53,7 @@ export const emailDomain = (email: unknown) => {
   if (typeof email !== 'string') return '';
   const at = email.lastIndexOf('@');
   if (at === -1) return '';
-  const raw = email
-    .slice(at + 1)
-    .trim()
-    .toLowerCase();
+  const raw = email.slice(at + 1).toLowerCase();
   const domain = domainToASCII(raw);
   // IDNA drops or folds some characters: refuse unless the checked name is the one Zendesk gets.
   if (domain !== raw && domainToUnicode(domain) !== raw.normalize('NFC')) return '';
