@@ -1,11 +1,11 @@
 /**
  * @jest-environment node
  */
-import { resolve4, resolve6, resolveMx } from 'node:dns/promises';
+import { resolve4, resolve6, resolveMx } from "node:dns/promises";
 
-import { emailDomain, emailDomainReceivesMail } from './emailDomain';
+import { emailDomain, emailDomainReceivesMail } from "./emailDomain";
 
-jest.mock('node:dns/promises', () => ({
+jest.mock("node:dns/promises", () => ({
   resolveMx: jest.fn(),
   resolve4: jest.fn(),
   resolve6: jest.fn(),
@@ -17,66 +17,101 @@ const aaaa = resolve6 as jest.MockedFunction<typeof resolve6>;
 
 const dnsError = (code: string) => Object.assign(new Error(code), { code });
 
-describe('emailDomainReceivesMail', () => {
+describe("emailDomainReceivesMail", () => {
   beforeEach(() => {
     jest.resetAllMocks();
-    jest.spyOn(console, 'error').mockImplementation(() => undefined);
-    mx.mockRejectedValue(dnsError('ENODATA'));
-    a.mockRejectedValue(dnsError('ENODATA'));
-    aaaa.mockRejectedValue(dnsError('ENODATA'));
+    jest.spyOn(console, "error").mockImplementation(() => undefined);
+    mx.mockRejectedValue(dnsError("ENODATA"));
+    a.mockRejectedValue(dnsError("ENODATA"));
+    aaaa.mockRejectedValue(dnsError("ENODATA"));
   });
 
-  it('accepts a domain with an MX record, without the fallback', async () => {
-    mx.mockResolvedValue([{ exchange: 'mx.example.com', priority: 10 }]);
+  it("accepts a domain with an MX record, without the fallback", async () => {
+    mx.mockResolvedValue([{ exchange: "mx.example.com", priority: 10 }]);
 
-    await expect(emailDomainReceivesMail('user@Example.com')).resolves.toBe(true);
-    expect(mx).toHaveBeenCalledWith('example.com');
+    await expect(emailDomainReceivesMail("user@Example.com")).resolves.toBe(
+      true,
+    );
+    expect(mx).toHaveBeenCalledWith("example.com");
     expect(a).not.toHaveBeenCalled();
   });
 
   it.each([
-    ['A', () => a.mockResolvedValue(['192.0.2.1'])],
-    ['AAAA', () => aaaa.mockResolvedValue(['2001:db8::1'])],
-  ])('falls back to an %s record when there is no MX', async (_, setUp) => {
+    ["A", () => a.mockResolvedValue(["192.0.2.1"])],
+    ["AAAA", () => aaaa.mockResolvedValue(["2001:db8::1"])],
+  ])("falls back to an %s record when there is no MX", async (_, setUp) => {
     setUp();
 
-    await expect(emailDomainReceivesMail('user@example.com')).resolves.toBe(true);
+    await expect(emailDomainReceivesMail("user@example.com")).resolves.toBe(
+      true,
+    );
   });
 
-  it('refuses a domain that does not exist (NXDOMAIN)', async () => {
-    mx.mockRejectedValue(dnsError('ENOTFOUND'));
-    a.mockRejectedValue(dnsError('ENOTFOUND'));
-    aaaa.mockRejectedValue(dnsError('ENOTFOUND'));
+  it("refuses a domain that does not exist (NXDOMAIN)", async () => {
+    mx.mockRejectedValue(dnsError("ENOTFOUND"));
+    a.mockRejectedValue(dnsError("ENOTFOUND"));
+    aaaa.mockRejectedValue(dnsError("ENOTFOUND"));
 
-    await expect(emailDomainReceivesMail('user@nope.invalid')).resolves.toBe(false);
+    await expect(emailDomainReceivesMail("user@nope.invalid")).resolves.toBe(
+      false,
+    );
   });
 
-  it('refuses a domain with no MX and no address record', async () => {
-    await expect(emailDomainReceivesMail('user@example.com')).resolves.toBe(false);
+  it("refuses a domain with no MX and no address record", async () => {
+    await expect(emailDomainReceivesMail("user@example.com")).resolves.toBe(
+      false,
+    );
   });
 
-  it('refuses a domain whose only MX is a null MX, without the fallback', async () => {
-    mx.mockResolvedValue([{ exchange: '', priority: 0 }]);
-    a.mockResolvedValue(['192.0.2.1']);
+  it.each([[""], ["."]])(
+    "refuses a domain whose only MX is a null MX (%p), without the fallback",
+    async (exchange) => {
+      mx.mockResolvedValue([{ exchange, priority: 0 }]);
+      a.mockResolvedValue(["192.0.2.1"]);
 
-    await expect(emailDomainReceivesMail('user@example.com')).resolves.toBe(false);
+      await expect(emailDomainReceivesMail("user@example.com")).resolves.toBe(
+        false,
+      );
+      expect(a).not.toHaveBeenCalled();
+    },
+  );
+
+  it("logs a failed address lookup at error level, apart from a missing record", async () => {
+    a.mockRejectedValue(dnsError("ESERVFAIL"));
+
+    await expect(emailDomainReceivesMail("user@example.com")).resolves.toBe(
+      false,
+    );
+    expect(console.error).toHaveBeenCalledWith(
+      "Email domain address lookup failed:",
+      "example.com",
+      ["ESERVFAIL"],
+    );
+  });
+
+  it("logs nothing at error level when the domain simply has no address", async () => {
+    await expect(emailDomainReceivesMail("user@example.com")).resolves.toBe(
+      false,
+    );
+    expect(console.error).not.toHaveBeenCalled();
+  });
+
+  it("refuses on a DNS error (SERVFAIL), without the fallback", async () => {
+    mx.mockRejectedValue(dnsError("ESERVFAIL"));
+    a.mockResolvedValue(["192.0.2.1"]);
+
+    await expect(emailDomainReceivesMail("user@example.com")).resolves.toBe(
+      false,
+    );
     expect(a).not.toHaveBeenCalled();
   });
 
-  it('refuses on a DNS error (SERVFAIL), without the fallback', async () => {
-    mx.mockRejectedValue(dnsError('ESERVFAIL'));
-    a.mockResolvedValue(['192.0.2.1']);
-
-    await expect(emailDomainReceivesMail('user@example.com')).resolves.toBe(false);
-    expect(a).not.toHaveBeenCalled();
-  });
-
-  it('refuses when the lookup takes longer than the timeout', async () => {
+  it("refuses when the lookup takes longer than the timeout", async () => {
     jest.useFakeTimers();
     try {
       mx.mockReturnValue(new Promise(() => undefined));
 
-      const result = emailDomainReceivesMail('user@example.com', 5_000);
+      const result = emailDomainReceivesMail("user@example.com", 5_000);
       jest.advanceTimersByTime(5_000);
 
       await expect(result).resolves.toBe(false);
@@ -85,16 +120,18 @@ describe('emailDomainReceivesMail', () => {
     }
   });
 
-  it('waits 5 s by default, and no longer', async () => {
+  it("waits 5 s by default, and no longer", async () => {
     jest.useFakeTimers();
     try {
       mx.mockReturnValue(new Promise(() => undefined));
-      const pending = Symbol('pending');
+      const pending = Symbol("pending");
 
-      const result = emailDomainReceivesMail('user@example.com');
-      jest.advanceTimersByTime(4_999);
-      await expect(Promise.race([result, Promise.resolve(pending)])).resolves.toBe(pending);
-      jest.advanceTimersByTime(1);
+      const result = emailDomainReceivesMail("user@example.com");
+      await jest.advanceTimersByTimeAsync(4_999);
+      await expect(
+        Promise.race([result, Promise.resolve(pending)]),
+      ).resolves.toBe(pending);
+      await jest.advanceTimersByTimeAsync(1);
 
       await expect(result).resolves.toBe(false);
     } finally {
@@ -102,13 +139,13 @@ describe('emailDomainReceivesMail', () => {
     }
   });
 
-  it('counts the fallback against the same timeout as the MX lookup', async () => {
+  it("counts the fallback against the same timeout as the MX lookup", async () => {
     jest.useFakeTimers();
     try {
       a.mockReturnValue(new Promise(() => undefined));
       aaaa.mockReturnValue(new Promise(() => undefined));
 
-      const result = emailDomainReceivesMail('user@example.com', 5_000);
+      const result = emailDomainReceivesMail("user@example.com", 5_000);
       jest.advanceTimersByTime(5_000);
 
       await expect(result).resolves.toBe(false);
@@ -117,8 +154,8 @@ describe('emailDomainReceivesMail', () => {
     }
   });
 
-  it.each([['user'], ['user@'], ['user@  '], [undefined], [42]])(
-    'refuses %p without a DNS call',
+  it.each([["user"], ["user@"], ["user@  "], [undefined], [42]])(
+    "refuses %p without a DNS call",
     async (email) => {
       await expect(emailDomainReceivesMail(email)).resolves.toBe(false);
       expect(mx).not.toHaveBeenCalled();
@@ -126,12 +163,33 @@ describe('emailDomainReceivesMail', () => {
   );
 });
 
-describe('emailDomain', () => {
-  it('keeps only the lowercased domain', () => {
-    expect(emailDomain('First.Last@Mail.Example.COM')).toBe('mail.example.com');
+describe("emailDomain", () => {
+  it("keeps only the lowercased domain", () => {
+    expect(emailDomain("First.Last@Mail.Example.COM")).toBe("mail.example.com");
   });
 
-  it('uses the part after the last @', () => {
-    expect(emailDomain('"a@b"@example.com')).toBe('example.com');
+  it("uses the part after the last @", () => {
+    expect(emailDomain('"a@b"@example.com')).toBe("example.com");
+  });
+
+  it("gives an internationalised domain in ASCII form", () => {
+    expect(emailDomain("user@Bücher.example")).toBe("xn--bcher-kva.example");
+  });
+
+  it.each([
+    ["a newline", "user@example.com\nforged log line"],
+    ["a space", "user@exa mple.com"],
+    ["a name over 253 characters", `user@${"a.".repeat(127)}com`],
+  ])("gives nothing for a domain with %s", (_, email) => {
+    expect(emailDomain(email)).toBe("");
+  });
+});
+
+describe("emailDomainReceivesMail on a domain that is not hostname-shaped", () => {
+  it("refuses without a DNS call", async () => {
+    await expect(
+      emailDomainReceivesMail(`user@${"x".repeat(300)}.com`),
+    ).resolves.toBe(false);
+    expect(mx).not.toHaveBeenCalled();
   });
 });
