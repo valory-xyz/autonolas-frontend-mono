@@ -55,11 +55,11 @@ agents. Two code checks and two Vercel rules limit that.
 
 - **Mail-domain check.** After the field validation and before any Zendesk call,
   `utils/emailDomain.ts` refuses, before any lookup, a domain that is not hostname-shaped or that
-  IDNA would drop or fold characters of (e.g. a zero-width space or a fullwidth full stop). It then resolves the
-  domain: MX, falling back to A/AAAA. No record, a null MX, a DNS error, or no answer within
-  `EMAIL_DOMAIN_LOOKUP_TIMEOUT_MS` (MX and fallback together) answers `400` with
-  `Email domain cannot receive mail`, as do the refusals before the lookup. It fails closed on purpose. Only the
-  domain is ever logged.
+  IDNA would turn into a different name (e.g. a zero-width space or a fullwidth full stop). It then
+  resolves the domain: MX, falling back to A/AAAA. No record, a null MX, a DNS error, or no answer
+  within `EMAIL_DOMAIN_LOOKUP_TIMEOUT_MS` (MX and fallback together) answers `400` with
+  `Email domain cannot receive mail`, as do the refusals before the lookup. It fails closed on
+  purpose. Only the domain is ever logged.
 - **Tags are fixed.** Every ticket gets exactly `ZENDESK_TICKET_TAGS`. The request's `tags` field
   is still accepted, so older Pearl builds keep working, but ignored.
 
