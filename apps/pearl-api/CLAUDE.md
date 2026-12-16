@@ -48,22 +48,20 @@ Guidance for working on the **Pearl API** app in this repo.
 - Test: `yarn nx test pearl-api`
 - Lint: `yarn nx lint pearl-api`
 
-## Support tickets (PSA-58)
+## Support tickets
 
 `POST /api/zendesk/create-ticket` is public, so anyone can put a ticket in front of PSA's support
 agents. Two code checks and two Vercel rules limit that.
 
 - **Mail-domain check.** After the field validation and before any Zendesk call,
   `utils/emailDomain.ts` resolves the email's domain: MX, falling back to A/AAAA. No record, a null
-  MX, a DNS error, or no answer within 5 s (MX and fallback together) answers `400` with
-  `Email domain cannot receive mail`. It fails closed on purpose. Only the domain is ever logged.
-  The module is not in the `utils` barrel: it imports `node:dns`, which breaks the client bundle.
-- **Tags are fixed.** Every ticket gets exactly `TICKET_TAGS` (`pearl`, `support`, `pearl-api`).
-  The request's `tags` field is still accepted, so older Pearl builds keep working, but ignored:
-  PSA routes on tags (e.g. `cs_person_requested`, `cs_held_*`), so a caller must not set them.
+  MX, a DNS error, or no answer within `EMAIL_DOMAIN_LOOKUP_TIMEOUT_MS` (MX and fallback together)
+  answers `400` with `Email domain cannot receive mail`. It fails closed on purpose. Only the
+  domain is ever logged.
+- **Tags are fixed.** Every ticket gets exactly `ZENDESK_TICKET_TAGS`. The request's `tags` field
+  is still accepted, so older Pearl builds keep working, but ignored.
 
-**Configure in the Vercel dashboard** (not in this repo; Enterprise plan, the only one with a 1 h
-window). From Vercel's [WAF Rate Limiting](https://vercel.com/docs/vercel-firewall/vercel-waf/rate-limiting)
+**Configure in the Vercel dashboard** (not in this repo; needs the Enterprise plan). From Vercel's [WAF Rate Limiting](https://vercel.com/docs/vercel-firewall/vercel-waf/rate-limiting)
 docs, for the `pearl-api` project:
 
 1. Open the `pearl-api` project in the Vercel dashboard, then **Firewall** in the sidebar.

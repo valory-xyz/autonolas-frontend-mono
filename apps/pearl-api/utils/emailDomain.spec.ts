@@ -20,6 +20,7 @@ const dnsError = (code: string) => Object.assign(new Error(code), { code });
 describe('emailDomainReceivesMail', () => {
   beforeEach(() => {
     jest.resetAllMocks();
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
     mx.mockRejectedValue(dnsError('ENODATA'));
     a.mockRejectedValue(dnsError('ENODATA'));
     aaaa.mockRejectedValue(dnsError('ENODATA'));
@@ -77,6 +78,23 @@ describe('emailDomainReceivesMail', () => {
 
       const result = emailDomainReceivesMail('user@example.com', 5_000);
       jest.advanceTimersByTime(5_000);
+
+      await expect(result).resolves.toBe(false);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('waits 5 s by default, and no longer', async () => {
+    jest.useFakeTimers();
+    try {
+      mx.mockReturnValue(new Promise(() => undefined));
+      const pending = Symbol('pending');
+
+      const result = emailDomainReceivesMail('user@example.com');
+      jest.advanceTimersByTime(4_999);
+      await expect(Promise.race([result, Promise.resolve(pending)])).resolves.toBe(pending);
+      jest.advanceTimersByTime(1);
 
       await expect(result).resolves.toBe(false);
     } finally {

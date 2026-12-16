@@ -125,13 +125,18 @@ describe('POST /api/zendesk/create-ticket', () => {
     receivesMail.mockResolvedValue(false);
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
 
-    const res = await call(ticket({ email: 'someone@nope.invalid' }));
+    try {
+      const res = await call(ticket({ email: 'someone@nope.invalid' }));
 
-    expect(res.statusCode).toBe(400);
-    expect(res.body).toEqual({ error: 'Bad request', message: 'Email domain cannot receive mail' });
-    expect(fetchMock).not.toHaveBeenCalled();
-    expect(JSON.stringify(warn.mock.calls)).not.toContain('someone@');
-    warn.mockRestore();
+      expect(res.statusCode).toBe(400);
+      expect(res.body).toEqual({ error: 'Bad request', message: 'Email domain cannot receive mail' });
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(receivesMail).toHaveBeenCalledWith('someone@nope.invalid');
+      expect(warn).toHaveBeenCalledWith(expect.any(String), 'nope.invalid');
+      expect(JSON.stringify(warn.mock.calls)).not.toContain('someone@');
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('checks the domain only after the field validation', async () => {

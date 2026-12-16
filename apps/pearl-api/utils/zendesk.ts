@@ -2,6 +2,7 @@ import {
   ZENDESK_CONFIG,
   ZENDESK_DESCRIPTION_MAX_CHARS,
   ZENDESK_SUBJECT_MAX_CHARS,
+  ZENDESK_TICKET_TAGS,
 } from '../constants';
 
 export const getZendeskRequestHeaders = (contentType: string = 'application/json') => {
@@ -19,12 +20,6 @@ export const getZendeskRequestHeaders = (contentType: string = 'application/json
   headers.set('Accept', 'application/json');
   return headers;
 };
-
-/**
- * Every ticket's tags, set here and never taken from the caller: PSA routes on tags, so a caller
- * able to set them could steer its own ticket.
- */
-export const TICKET_TAGS = ['pearl', 'support', 'pearl-api'] as const;
 
 type GenerateZendeskTicketInfoParams = {
   email?: string;
@@ -51,7 +46,7 @@ export const generateZendeskTicketInfo = ({
         name: email ? email.split('@')[0] : undefined,
       },
       priority: 'normal',
-      tags: [...TICKET_TAGS],
+      tags: [...ZENDESK_TICKET_TAGS],
     },
   };
 };

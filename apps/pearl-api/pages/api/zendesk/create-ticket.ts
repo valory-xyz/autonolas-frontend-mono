@@ -18,7 +18,7 @@ type RequestBody = {
   subject: string;
   description: string;
   uploadTokens?: string[];
-  /** Accepted so older Pearl builds that send it keep working; ignored (see `TICKET_TAGS`). */
+  /** Accepted so older Pearl builds that send it keep working; ignored (see `ZENDESK_TICKET_TAGS`). */
   tags?: string[];
 };
 
