@@ -2,12 +2,13 @@ import {
   DispenserPause,
   TREASURY_PAUSED,
   TREASURY_UNPAUSED,
-  UNVERIFIED_MESSAGE,
   checkStakingClaimAvailability,
   getStakingClaimAvailability,
   isNewerObservation,
   readPauseReadings,
 } from './dispenser-availability';
+
+import { UNVERIFIED_MESSAGE } from 'common-util/constants/availability';
 
 const mockReadContracts = jest.fn();
 const mockReadContract = jest.fn();
@@ -18,9 +19,12 @@ jest.mock('@wagmi/core', () => ({
   getBlock: (...args: unknown[]) => mockGetBlock(...args),
 }));
 jest.mock('common-util/config/wagmi', () => ({ wagmiConfig: {} }));
+jest.mock('common-util/constants/addresses', () => ({
+  DISPENSER_ADDRESS: '0x78Bd94F48CAe623CC74828eCbFEBE3bDF428D83D',
+}));
 jest.mock('libs/util-contracts/src/lib/abiAndAddresses', () => ({
   DISPENSER: {
-    addresses: { 1: '0x5650300fCBab43A0D7D02F8Cb5d0f039402593f0' },
+    addresses: { 1: '0x78Bd94F48CAe623CC74828eCbFEBE3bDF428D83D' },
     abi: [],
   },
   TREASURY: {
@@ -116,7 +120,6 @@ describe('readPauseReadings', () => {
     );
   });
 
-  // Regression: the Treasury flag must belong to the Treasury bound at the same block.
   it('reads both pause flags and the Treasury binding at one block', async () => {
     mockReadContracts.mockResolvedValue([0, '0x1111111111111111111111111111111111111111']);
     mockReadContract.mockResolvedValue(1);

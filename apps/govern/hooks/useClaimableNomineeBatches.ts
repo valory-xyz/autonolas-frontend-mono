@@ -1,317 +1,167 @@
-import { useMemo, useCallback } from 'react';
-import { useQueryClient } from '@tanstack/react-query';
-import type { Address } from 'viem';
-import { mainnet } from 'viem/chains';
-import { useReadContract, useReadContracts } from 'wagmi';
-import { cloneDeep } from 'lodash';
+import { useEffect, useMemo, useCallback, useRef, useState } from 'react';
+import { useStore } from 'react-redux';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useAccount } from 'wagmi';
 
-import { useAppSelector } from 'store/index';
-import { useNomineesWeights } from 'hooks/useNomineesWeights';
-import { TOKENOMICS } from 'libs/util-contracts/src';
-import { DISPENSER } from 'libs/util-contracts/src/lib/abiAndAddresses';
+import { pruneOwnClaims } from 'store/govern';
+import { type RootState, useAppDispatch } from 'store/index';
+import { getErrorMessage } from 'libs/util-functions/src';
 
-import { getNomineeHash } from 'common-util/functions/nominee-hash';
-import { useEpochCounter, useEpochTokenomics } from 'components/Donate/hooks';
-import type { StakingContract } from 'types';
+import {
+  type ClaimableBatchesRefresh,
+  type Cursors,
+  getCursorChange,
+  getExpectedCursors,
+  getRefreshChange,
+} from 'common-util/functions/claim-batches';
+import { type NomineeKey, nomineeKey } from 'common-util/functions/nominee-key';
+import {
+  buildClaimPlan,
+  type ClaimPlan,
+  type PlanStep,
+  type TargetHistory,
+} from 'common-util/functions/historical-claim-plan';
+import {
+  type ClaimPlanInputs,
+  readClaimPlanInputs,
+} from 'common-util/functions/historical-claim-reads';
 
-const MAX_BATCH_SIZE = 10;
+export const CLAIM_PLAN_QUERY_KEY = ['govern', 'historical-claim-plan'] as const;
 
-const useMinStakingValue = ({ epoch }: { epoch: number | null }) => {
-  const { data: minStakingWeight, isLoading: isMinStakingLoading } = useReadContract({
-    address: TOKENOMICS.addresses[mainnet.id],
-    abi: TOKENOMICS.abi,
-    chainId: mainnet.id,
-    functionName: 'mapEpochStakingPoints',
-    args: epoch ? [BigInt(epoch)] : undefined,
-    query: {
-      enabled: !!epoch,
-      select: (data) => {
-        const [, , minStakingWeight] = data;
-        return minStakingWeight;
-      },
-    },
-  });
-
-  return { minStakingWeight, isMinStakingLoading };
-};
-
-const useNomineesLastClaimedStakingEpoch = ({ nominees }: { nominees: StakingContract[] }) => {
-  const queryClient = useQueryClient();
-  const contracts = nominees.map((nominee) => ({
-    address: DISPENSER.addresses[mainnet.id],
-    abi: DISPENSER.abi,
-    chainId: mainnet.id,
-    functionName: 'mapLastClaimedStakingEpochs',
-    args: [getNomineeHash(nominee.address, nominee.chainId)],
-  }));
-  const {
-    data: lastClaimedStakingEpoch,
-    isLoading: isLastClaimedLoading,
-    queryKey,
-  } = useReadContracts({
-    contracts,
-  });
-
-  const clearLastClaimedStakingEpoch = useCallback(() => {
-    queryClient.removeQueries({ queryKey });
-  }, [queryClient, queryKey]);
-
-  // Map the results to an object with nominee address as key
-  const lastClaimedStakingEpochByNominee = useMemo(() => {
-    if (!lastClaimedStakingEpoch) return null;
-
-    return lastClaimedStakingEpoch.reduce(
-      (acc, res, index) => {
-        acc[nominees[index].address] = res;
-        return acc;
-      },
-      {} as Record<Address, (typeof lastClaimedStakingEpoch)[number]>,
-    );
-  }, [lastClaimedStakingEpoch, nominees]);
-
-  return {
-    lastClaimedStakingEpochByNominee,
-    isLastClaimedLoading,
-    clearLastClaimedStakingEpoch,
-  };
-};
-
-const useNomineesWeightsAtPrevEpochEnd = ({
-  nominees,
-  previousEpoch,
-}: {
-  nominees: StakingContract[];
-  previousEpoch: number | null;
-}) => {
-  const { data: prevEpochPoint } = useEpochTokenomics(previousEpoch);
-
-  const { data: nomineesWeightsAtPrevEpochEnd } = useNomineesWeights(
-    nominees.map((nominee) => ({
-      account: nominee.address,
-      chainId: BigInt(nominee.chainId),
-    })),
-    prevEpochPoint?.endTime || null,
-  );
-
-  return {
-    nomineesWeightsAtPrevEpochEnd,
-  };
-};
+/** Cursors keyed by chain and address together: one staking address on two chains is two. */
+const cursorsOf = (inputs: ClaimPlanInputs): Record<NomineeKey, number> =>
+  Object.fromEntries(
+    inputs.candidates.map((c) => [nomineeKey(c.chainId, c.target), c.cursor]),
+  ) as Record<NomineeKey, number>;
 
 /**
- * Assuming max batch size to be "3"
- * nomineesTimesToClaimArray: [[0x1, 1], [0x2, 1], [0x3, 2], [0x4, 1]]
- *
- * returns:
- * [
- *  [0x1, 0x2, 0x3],
- *  [0x3, 0x4],
- * ]
+ * Starts each history at the cursor this user's own confirmed claims moved it to. A read can lag
+ * those claims, and a plan built from it alone would offer epochs they already processed.
  */
-const chunkNomineesArrayByTimeToClaim = (
-  nomineesTimesToClaimArray: [Address, number][],
-  chunkSize: number = MAX_BATCH_SIZE,
-) => {
-  const chunks: Address[][] = [];
-  let filteredNomineesTimesToClaim = cloneDeep(nomineesTimesToClaimArray);
+const applyOwnClaims = (histories: TargetHistory[], own: Cursors): TargetHistory[] =>
+  histories.map((history) => {
+    const ownThrough = own[nomineeKey(history.chainId, history.target)];
+    const expected = Math.max(history.cursor, ownThrough ?? history.cursor);
+    if (expected === history.cursor) return history;
+    return {
+      ...history,
+      cursor: expected,
+      epochs: history.epochs.slice(expected - history.cursor),
+    };
+  });
 
-  // eslint-disable-next-line no-constant-condition
-  while (true) {
-    const currentChunk: Address[] = [];
-    let index = 0;
+export const buildPlanFromInputs = (inputs: ClaimPlanInputs, own: Cursors): ClaimPlan =>
+  buildClaimPlan({
+    histories: applyOwnClaims(inputs.histories, own),
+    maxNumClaimingEpochs: inputs.bounds.maxNumClaimingEpochs,
+    maxNumStakingTargets: inputs.bounds.maxNumStakingTargets,
+    withheldByChain: inputs.withheldByChain,
+  });
 
-    for (index = 0; index < Math.min(chunkSize, filteredNomineesTimesToClaim.length); index++) {
-      const nominee = filteredNomineesTimesToClaim[index][0];
-      currentChunk.push(nominee);
-      /* Decrease time to claim by 1 each time the nominee gets into the currentChunk, this ensures 
-      the order as well as the times a nominee needs to be claimed works as expected */
-      filteredNomineesTimesToClaim[index][1] -= 1;
-    }
-
-    chunks.push(currentChunk);
-    filteredNomineesTimesToClaim = filteredNomineesTimesToClaim.filter(
-      ([, timesToClaim]) => timesToClaim > 0,
-    );
-
-    if (filteredNomineesTimesToClaim.length === 0) {
-      break;
-    }
-  }
-
-  return chunks;
-};
-
+/**
+ * The default claim plan: every eligible unprocessed epoch of current and removed nominees,
+ * quoted historically and ordered by cursor (see `historical-claim-plan.ts`). Its steps are the
+ * transactions; the claim hook always sends the first one, and the plan is rebuilt from fresh
+ * cursors after each confirmation.
+ */
 export const useClaimableNomineesBatches = () => {
-  const nominees = useAppSelector((state) => state.govern.stakingContracts);
-  const { data: currentEpoch, isLoading: isEpochLoading } = useEpochCounter();
-  const previousEpoch = currentEpoch ? currentEpoch - 1 : null;
-  const { minStakingWeight, isMinStakingLoading } = useMinStakingValue({
-    epoch: previousEpoch,
-  });
-  const { lastClaimedStakingEpochByNominee, isLastClaimedLoading, clearLastClaimedStakingEpoch } =
-    useNomineesLastClaimedStakingEpoch({ nominees });
-  const { nomineesWeightsAtPrevEpochEnd } = useNomineesWeightsAtPrevEpochEnd({
-    nominees,
-    previousEpoch,
+  const { address: account } = useAccount();
+  const queryClient = useQueryClient();
+  const queryKey = useMemo(() => [...CLAIM_PLAN_QUERY_KEY, account ?? null] as const, [account]);
+
+  const {
+    data: inputs,
+    error: inputsError,
+    isLoading: isInputsLoading,
+  } = useQuery({
+    queryKey,
+    queryFn: () => {
+      if (!account) throw new Error('Connect a wallet to load the claim plan.');
+      return readClaimPlanInputs(account);
+    },
+    enabled: !!account,
+    staleTime: Infinity,
+    refetchOnWindowFocus: false,
+    retry: false,
   });
 
-  // Calculate if we're still loading data
-  const isLoading =
-    isEpochLoading ||
-    isMinStakingLoading ||
-    isLastClaimedLoading ||
-    !nominees.length ||
-    !nomineesWeightsAtPrevEpochEnd;
+  const store = useStore<RootState>();
+  const dispatch = useAppDispatch();
+  // In the store, so a claim confirmed after its modal closed still counts in the next one.
+  const readOwnClaims = useCallback(
+    (): Cursors => store.getState().govern.ownClaimedThrough,
+    [store],
+  );
+
+  // Bumped by a refresh, so the shown plan takes up claims recorded since it was built.
+  const [refreshCount, setRefreshCount] = useState(0);
+
+  const { plan, buildError, builtWithOwnClaims } = useMemo((): {
+    plan: ClaimPlan | null;
+    buildError: unknown;
+    builtWithOwnClaims: Cursors;
+  } => {
+    const own = readOwnClaims();
+    if (!inputs) return { plan: null, buildError: null, builtWithOwnClaims: own };
+    try {
+      return { plan: buildPlanFromInputs(inputs, own), buildError: null, builtWithOwnClaims: own };
+    } catch (error) {
+      return { plan: null, buildError: error, builtWithOwnClaims: own };
+    }
+    // The body does not read `refreshCount`; it is listed only to force the rebuild.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [inputs, readOwnClaims, refreshCount]);
+  const shownOwnClaims = useRef(builtWithOwnClaims);
+  shownOwnClaims.current = builtWithOwnClaims;
+
+  const readError = inputsError ?? buildError;
+  useEffect(() => {
+    if (readError) console.error('Could not build the staking incentives claim plan', readError);
+  }, [readError]);
+  const claimableBatchesError = readError ? getErrorMessage(readError) : null;
+
+  const isLoading = !readError && (isInputsLoading || (!!account && !inputs));
+
+  const clearClaimableBatches = useCallback(async () => {
+    await queryClient.removeQueries({ queryKey: CLAIM_PLAN_QUERY_KEY });
+  }, [queryClient]);
+
+  // The inputs the plan was last built from, so a refresh can tell whether any cursor moved.
+  const builtFrom = useRef(inputs ?? null);
+  builtFrom.current = inputs ?? null;
 
   /**
-   * Clear the last claimed staking epoch for the nominees, this is required in
-   * case the user claims one or more batches and closes the modal but few batches
-   * are still remaining to be claimed. This will make sure we show the latest state to the user.
+   * Re-reads the limits, the cursors and the historical quotes, and rebuilds the plan. Throws
+   * when a read fails, so a failed refresh never reads as "nothing left to claim".
    */
-  const clearClaimableBatches = useCallback(async () => {
-    await clearLastClaimedStakingEpoch();
-  }, [clearLastClaimedStakingEpoch]);
-
-  const nomineesToClaimBatches = useMemo(() => {
-    if (
-      !nominees.length ||
-      !lastClaimedStakingEpochByNominee ||
-      !currentEpoch ||
-      !minStakingWeight ||
-      !nomineesWeightsAtPrevEpochEnd
-    )
-      return [];
-
-    /**
-     * Filter nominees to be claimed as per the conditions:
-     * 1. Nominee's relative weight > min staking weight
-     * 2. Nominee has not claimed in the current or future epochs
-     */
-    const filteredNominees = nominees.filter((nominee) => {
-      const nomineeRelativeWeight = nomineesWeightsAtPrevEpochEnd[nominee.address].percentage * 100;
-      const lastClaimedStakingEpoch = Number(
-        lastClaimedStakingEpochByNominee[nominee.address].result,
-      );
-
-      return nomineeRelativeWeight >= minStakingWeight && lastClaimedStakingEpoch < currentEpoch;
-    });
-
-    /**
-     * Group nominees by chain Ids and extract their addresses
-     */
-    const nomineesByChain = filteredNominees.reduce(
-      (acc, nominee) => {
-        acc[nominee.chainId] = [...(acc[nominee.chainId] || []), nominee.address];
-        return acc;
-      },
-      {} as Record<number, Address[]>,
+  const refetchClaimableBatches = useCallback(async (): Promise<
+    ClaimableBatchesRefresh<PlanStep>
+  > => {
+    if (!account) throw new Error('Connect a wallet to refresh the claim plan.');
+    const fresh = await readClaimPlanInputs(account, builtFrom.current ?? undefined);
+    const freshCursors = cursorsOf(fresh);
+    const previous = builtFrom.current ? cursorsOf(builtFrom.current) : null;
+    const own = readOwnClaims();
+    const change = getRefreshChange(
+      getCursorChange(previous, getExpectedCursors(previous, own), freshCursors),
+      getExpectedCursors(previous, shownOwnClaims.current),
+      getExpectedCursors(freshCursors, own),
     );
-
-    /**
-     * Sort the addresses lexicographically
-     */
-    const sortedNomineesByChain = Object.keys(nomineesByChain).reduce(
-      (acc, chainId) => {
-        acc[Number(chainId)] = nomineesByChain[Number(chainId)].sort((a, b) =>
-          a.toString().localeCompare(b.toString()),
-        );
-        return acc;
-      },
-      {} as Record<number, Address[]>,
-    );
-
-    /**
-     * Chunk the nominees array into smaller arrays of max size `MAX_BATCH_SIZE`
-     * eg:
-     * {
-     *  1: [
-     *    [0x1, 0x2, 0x3],
-     *    [0x4, 0x5, 0x6],
-     *    [0x7, 0x8, 0x9],
-     *    [0x10, 0x11, 0x12],
-     *  ],
-     *  2: [
-     *    [0x13, 0x14, 0x15],
-     *    [0x16, 0x17, 0x18],
-     *    [0x19, 0x20, 0x21],
-     *    [0x22, 0x23, 0x24],
-     *  ],
-     * }
-     */
-    const batchesByChain = Object.keys(sortedNomineesByChain).reduce(
-      (acc, chainId) => {
-        const nominees = sortedNomineesByChain[Number(chainId)];
-
-        /**
-         * Nominees along with their timesToClaim
-         * eg: [[0x1, 1], [0x2, 1], [0x3, 2], [0x4, 1]]
-         */
-        const nomineesTimesToClaimArray = nominees.reduce(
-          (acc, nominee) => {
-            const lastClaimedStakingEpoch = Number(
-              lastClaimedStakingEpochByNominee[nominee].result,
-            );
-            acc.push([nominee, currentEpoch - lastClaimedStakingEpoch]);
-            return acc;
-          },
-          [] as [Address, number][],
-        );
-        const chunks = chunkNomineesArrayByTimeToClaim(nomineesTimesToClaimArray, MAX_BATCH_SIZE);
-        acc[Number(chainId)] = chunks;
-        return acc;
-      },
-      {} as Record<number, Address[][]>,
-    );
-
-    /**
-     * Sort the chain ids in ascending order
-     */
-    const sortedChainIds = Object.keys(batchesByChain).sort((a, b) => Number(a) - Number(b));
-
-    /**
-     * Create batches of nominees to claim
-     * eg:
-     * [
-     *    [[1, 2], [[0x1, 0x2, 0x3], [0x13, 0x14, 0x15]]],
-     *    [[1, 2], [[0x4, 0x5, 0x6], [0x16, 0x17, 0x18]]],
-     * ]
-     * The max size of the second element of the subarray would be determined by the `MAX_BATCH_SIZE`
-     */
-    let batchIndex = 0;
-    const batches: [number[], Address[][]][] = [];
-    // eslint-disable-next-line no-constant-condition
-    while (true) {
-      const currentBatchChainIds: number[] = [];
-      const currentBatchNominees: Address[][] = [];
-
-      sortedChainIds.forEach((chainId) => {
-        const nomineesByChainAtIndex = batchesByChain[Number(chainId)]?.[batchIndex] || [];
-        if (nomineesByChainAtIndex.length !== 0) {
-          currentBatchChainIds.push(Number(chainId));
-          currentBatchNominees.push(nomineesByChainAtIndex);
-        }
-      });
-
-      batchIndex++;
-      if (currentBatchNominees.length === 0) {
-        break;
-      }
-
-      batches.push([currentBatchChainIds, currentBatchNominees]);
-    }
-
-    return batches;
-  }, [
-    nominees,
-    lastClaimedStakingEpochByNominee,
-    currentEpoch,
-    minStakingWeight,
-    nomineesWeightsAtPrevEpochEnd,
-  ]);
+    builtFrom.current = fresh;
+    queryClient.setQueryData(queryKey, fresh);
+    dispatch(pruneOwnClaims(freshCursors));
+    setRefreshCount((count) => count + 1);
+    const rebuilt = buildPlanFromInputs(fresh, readOwnClaims());
+    return { steps: rebuilt.steps, isComplete: rebuilt.isComplete, change };
+  }, [account, queryClient, queryKey, readOwnClaims, dispatch]);
 
   return {
-    nomineesToClaimBatches,
+    plan,
+    bounds: inputs?.bounds ?? null,
+    nomineesToClaimBatches: plan?.steps ?? [],
+    claimableBatchesError,
     isLoadingClaimableBatches: isLoading,
     clearClaimableBatches,
+    refetchClaimableBatches,
   };
 };

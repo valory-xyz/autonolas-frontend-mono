@@ -1,9 +1,11 @@
-import { type QueryClient, useQuery } from '@tanstack/react-query';
+import { type QueryClient, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useCallback } from 'react';
 
 import {
   type ObservedAvailability,
   checkStakingClaimAvailability,
   isNewerObservation,
+  readPauseReadings,
 } from 'common-util/functions/dispenser-availability';
 
 export const STAKING_CLAIM_AVAILABILITY_QUERY_KEY = [
@@ -21,27 +23,21 @@ export type StakingClaimAvailability = ObservedAvailability | { status: 'checkin
 const newestOf = (current: ObservedAvailability | undefined, incoming: ObservedAvailability) =>
   current?.observed && isNewerObservation(current.observed, incoming.observed) ? current : incoming;
 
-/**
- * Writes a reading into the shared query unless a newer one is already there, so the pre-wallet
- * recheck and the poll can resolve in any order without an older result winning.
- */
+/** Keeps a slow poll from overwriting a newer pre-wallet check in the shared cache. */
 export const recordAvailability = (queryClient: QueryClient, incoming: ObservedAvailability) =>
   queryClient.setQueryData<ObservedAvailability>(STAKING_CLAIM_AVAILABILITY_QUERY_KEY, (current) =>
     newestOf(current, incoming),
   );
 
-/**
- * Whether staking incentive claims pass the Dispenser's pause check. `checkStakingClaimAvailability`
- * never throws, so a failed read is `unverified`, never `available`.
- */
+/** Polls staking claim availability and exposes the latest verified or unverified reading. */
 export const useStakingClaimAvailability = ({
   enabled = true,
   pollIntervalMs,
 }: { enabled?: boolean; pollIntervalMs?: number } = {}) => {
+  const queryClient = useQueryClient();
   const { data } = useQuery({
     queryKey: STAKING_CLAIM_AVAILABILITY_QUERY_KEY,
     queryFn: () => checkStakingClaimAvailability(),
-    // Compare at the cache write so a completed poll cannot overwrite a newer pre-wallet read.
     structuralSharing: (current, incoming) =>
       newestOf(current as ObservedAvailability | undefined, incoming as ObservedAvailability),
     enabled,
@@ -50,6 +46,20 @@ export const useStakingClaimAvailability = ({
     staleTime: 0,
   });
 
+  const checkNow = useCallback(
+    async (blockNumber?: bigint) => {
+      const fresh = await checkStakingClaimAvailability(() => readPauseReadings(blockNumber));
+      const latest = recordAvailability(queryClient, fresh) ?? fresh;
+      return latest.status === 'available' ? fresh : latest;
+    },
+    [queryClient],
+  );
+
+  const readCachedAvailability = useCallback(
+    () => queryClient.getQueryData<ObservedAvailability>(STAKING_CLAIM_AVAILABILITY_QUERY_KEY),
+    [queryClient],
+  );
+
   const availability: StakingClaimAvailability = data ?? { status: 'checking' };
-  return { availability };
+  return { availability, checkNow, readCachedAvailability };
 };
