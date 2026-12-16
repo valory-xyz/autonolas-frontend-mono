@@ -144,7 +144,7 @@ describe('emailDomainReceivesMail', () => {
     }
   });
 
-  it.each([['user'], ['user@'], ['user@  '], [undefined], [42]])(
+  it.each([['user'], ['user@'], ['user@  '], [undefined], [42], [`user@${'x'.repeat(300)}.com`]])(
     'refuses %p without a DNS call',
     async (email) => {
       await expect(emailDomainReceivesMail(email)).resolves.toBe(false);
@@ -157,9 +157,9 @@ describe('emailDomainReceivesMail', () => {
 const nameOfLength = (length: number) => {
   const labels: string[] = [];
   let left = length;
-  while (left > 64) {
-    labels.push('a'.repeat(63));
-    left -= 64;
+  while (left > 63) {
+    labels.push('a'.repeat(Math.min(63, left - 2)));
+    left -= labels[labels.length - 1].length + 1;
   }
   labels.push('b'.repeat(left));
   return labels.join('.');
@@ -183,7 +183,12 @@ describe('emailDomain', () => {
   });
 
   it.each([
-    ['a newline', 'user@example.com\nforged log line'],
+    ['a newline', 'user@gm\nail.com'],
+    ['a tab', 'user@gm\tail.com'],
+    ['a zero-width space', 'user@gm\u200bail.com'],
+    ['a leading hyphen in a label', 'user@-a.com'],
+    ['a trailing hyphen in a label', 'user@a-.com'],
+    ['a trailing dot', 'user@example.com.'],
     ['a space', 'user@exa mple.com'],
     ['an underscore', 'user@ex_ample.com'],
     ['an asterisk', 'user@a*b.com'],
@@ -194,11 +199,13 @@ describe('emailDomain', () => {
   ])('gives nothing for a domain with %s', (_, email) => {
     expect(emailDomain(email)).toBe('');
   });
-});
 
-describe('emailDomainReceivesMail on a domain that is not hostname-shaped', () => {
-  it('refuses without a DNS call', async () => {
-    await expect(emailDomainReceivesMail(`user@${'x'.repeat(300)}.com`)).resolves.toBe(false);
-    expect(mx).not.toHaveBeenCalled();
-  });
+  it.each([[128], [253]])(
+    'builds test names of exactly %i characters, labels within 63',
+    (length) => {
+      const name = nameOfLength(length);
+      expect(name).toHaveLength(length);
+      expect(name.split('.').every((label) => label.length >= 1 && label.length <= 63)).toBe(true);
+    },
+  );
 });

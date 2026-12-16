@@ -10,9 +10,12 @@ const errorCode = (error: unknown) => (error as NodeJS.ErrnoException | undefine
 
 const isNoRecordError = (error: unknown) => NO_RECORD_CODES.has(errorCode(error));
 
-/** RFC 1035 in text form: labels of 1–63 letters, digits or inner `-`, at most 253 characters in all. */
+/** RFC 1123: labels of 1–63 letters, digits or inner `-`, at most 253 characters in all. */
 const HOSTNAME_PATTERN =
   /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
+
+/** Characters `domainToASCII` would silently drop, so the checked name would not be the one Zendesk gets. */
+const DROPPED_BY_IDNA = /[\s\p{Cc}\p{Cf}]/u;
 
 const hasAddressRecord = async (domain: string) => {
   const lookups = await Promise.allSettled([resolve4(domain), resolve6(domain)]);
@@ -53,12 +56,12 @@ export const emailDomain = (email: unknown) => {
   if (typeof email !== 'string') return '';
   const at = email.lastIndexOf('@');
   if (at === -1) return '';
-  const domain = domainToASCII(
-    email
-      .slice(at + 1)
-      .trim()
-      .toLowerCase(),
-  );
+  const raw = email
+    .slice(at + 1)
+    .trim()
+    .toLowerCase();
+  if (DROPPED_BY_IDNA.test(raw)) return '';
+  const domain = domainToASCII(raw);
   return HOSTNAME_PATTERN.test(domain) ? domain : '';
 };
 
