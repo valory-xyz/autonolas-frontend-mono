@@ -1,10 +1,12 @@
 import { getBlock, readContract, readContracts } from '@wagmi/core';
 import type { Abi, Address } from 'viem';
-import { mainnet } from 'viem/chains';
 
-import { DISPENSER, TREASURY } from 'libs/util-contracts/src/lib/abiAndAddresses';
+import { TREASURY } from 'libs/util-contracts/src/lib/abiAndAddresses';
 
 import { wagmiConfig } from 'common-util/config/wagmi';
+import { dispenserParams } from 'common-util/config/dispenser';
+import { MAINNET_CHAIN_ID } from 'common-util/constants/chains';
+import { UNVERIFIED_MESSAGE } from 'common-util/constants/availability';
 
 export enum DispenserPause {
   Unpaused = 0,
@@ -30,21 +32,13 @@ export type ActionAvailability =
   | { status: 'paused'; reason: string }
   | { status: 'unverified'; reason: string };
 
-export const UNVERIFIED_MESSAGE = 'Unable to verify availability';
-
-/**
- * When a reading was taken: `seq` is assigned when the check starts, `blockNumber` when its reads
- * succeeded. Used so a check that started earlier, or read an older block, never replaces a newer
- * result (e.g. a slow poll overwriting the pause the pre-wallet recheck just found).
- */
+/** Records the read start sequence and, when available, the block read. */
 export type Observation = { seq: number; blockNumber?: bigint };
 export type ObservedAvailability =
   | (Exclude<ActionAvailability, { status: 'unverified' }> & {
       observed: Observation & { blockNumber: bigint };
     })
-  | (Extract<ActionAvailability, { status: 'unverified' }> & {
-      observed: Observation;
-    });
+  | (Extract<ActionAvailability, { status: 'unverified' }> & { observed: Observation });
 
 let lastObservationSeq = 0;
 export const nextObservationSeq = () => {
@@ -95,24 +89,17 @@ export const getStakingClaimAvailability = ({
   return { status: 'available' };
 };
 
-const MAINNET_CHAIN_ID: number = mainnet.id;
-const dispenserParams = {
-  address: (DISPENSER.addresses as Record<number, Address>)[mainnet.id],
-  abi: DISPENSER.abi as Abi,
-  chainId: MAINNET_CHAIN_ID,
-} as const;
-
-/**
- * Reads the two pause flags the Dispenser checks, and the Treasury binding, all at one block, so
- * the Treasury flag belongs to the Treasury the Dispenser pointed to at that same block. The
- * Treasury is the one the Dispenser points to on chain, not the `TREASURY` constant.
- */
-export const readPauseReadings = async (): Promise<PauseReadings> => {
+/** Reads both pause flags and the Dispenser’s Treasury address at one block. */
+export const readPauseReadings = async (block?: bigint): Promise<PauseReadings> => {
   // The latest-block request bypasses Viem's block-number cache and pending read deduplication.
-  const { number: blockNumber } = await getBlock(wagmiConfig, {
-    chainId: MAINNET_CHAIN_ID,
-    blockTag: 'latest',
-  });
+  const blockNumber =
+    block ??
+    (
+      await getBlock(wagmiConfig, {
+        chainId: MAINNET_CHAIN_ID,
+        blockTag: 'latest',
+      })
+    ).number;
   const [dispenserPaused, treasury] = await readContracts(wagmiConfig, {
     allowFailure: false,
     blockNumber,
