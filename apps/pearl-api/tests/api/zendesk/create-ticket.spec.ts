@@ -142,6 +142,21 @@ describe('POST /api/zendesk/create-ticket', () => {
     }
   });
 
+  it('logs a placeholder, not the address, when the domain is not a hostname', async () => {
+    receivesMail.mockResolvedValue(false);
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    try {
+      const res = await call(ticket({ email: 'someone@exa mple.com' }));
+
+      expect(res.statusCode).toBe(400);
+      expect(warn).toHaveBeenCalledWith(expect.any(String), '(not a hostname)');
+      expect(JSON.stringify(warn.mock.calls)).not.toContain('someone');
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it('checks the domain only after the field validation', async () => {
     await call(ticket({ subject: 's'.repeat(101) }));
 
