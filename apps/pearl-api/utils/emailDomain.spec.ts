@@ -124,6 +124,18 @@ describe('emailDomainReceivesMail', () => {
     }
   });
 
+  it('leaves no timer behind once the lookup answers', async () => {
+    jest.useFakeTimers();
+    try {
+      mx.mockResolvedValue([{ exchange: 'mx.example.com', priority: 10 }]);
+
+      await expect(emailDomainReceivesMail('user@example.com')).resolves.toBe(true);
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('counts the fallback against the same timeout as the MX lookup', async () => {
     jest.useFakeTimers();
     try {
@@ -164,6 +176,18 @@ const nameOfLength = (length: number) => {
 describe('emailDomain', () => {
   it('keeps a name of exactly 253 characters', () => {
     expect(emailDomain(`user@${nameOfLength(253)}`)).toHaveLength(253);
+  });
+
+  it('refuses a name of 254 characters before the slow IDNA conversion', () => {
+    const toASCII = jest.spyOn(jest.requireActual('node:url'), 'domainToASCII');
+    try {
+      expect(emailDomain(`user@${nameOfLength(254)}`)).toBe('');
+      expect(toASCII).not.toHaveBeenCalled();
+      emailDomain(`user@${nameOfLength(253)}`);
+      expect(toASCII).toHaveBeenCalledTimes(1);
+    } finally {
+      toASCII.mockRestore();
+    }
   });
 
   it('keeps only the lowercased domain', () => {

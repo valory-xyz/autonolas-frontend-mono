@@ -53,6 +53,8 @@ export const emailDomain = (email: unknown) => {
   const at = email.lastIndexOf('@');
   if (at === -1) return '';
   const raw = email.slice(at + 1).toLowerCase();
+  // Longest valid domain. Checked first because the IDNA conversion is slow on very long input.
+  if (raw.length > 253) return '';
   const domain = domainToASCII(raw);
   // IDNA drops or folds some characters: refuse unless the checked name is the one Zendesk gets.
   if (domain !== raw && domainToUnicode(domain) !== raw.normalize('NFC')) return '';

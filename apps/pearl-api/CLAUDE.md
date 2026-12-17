@@ -68,7 +68,8 @@ docs, for the `pearl-api` project:
 1. Open the `pearl-api` project in the Vercel dashboard, then **Firewall** in the sidebar.
 2. Select **Configure** (top right), then **+ New Rule**.
 3. Name it `pearl-api create-ticket rate limit`.
-4. Under **Configure**, add the condition **Request Path** · **Equals** · `/api/zendesk/create-ticket`.
+4. Under **Configure**, add the condition **Request Path** · **Equals** · `/api/zendesk/create-ticket`,
+   and the condition **Method** · **Equals** · `POST`, so CORS preflights are not counted.
 5. For **Then**, select **Rate Limit**; on the first rate-limit rule, review the **Rate Limiting
    Pricing** dialog and select **Continue**.
 6. Select **Fixed Window**; set **Time Window** to 1 hour and **Request Limit** to `5`.
