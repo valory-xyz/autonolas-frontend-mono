@@ -1,6 +1,7 @@
 import { ethers } from 'ethers';
 
 import { IDENTITY_REGISTRY_UPGRADEABLE } from 'libs/util-contracts/src/lib/abiAndAddresses/identityRegistryUpgradeable';
+import { isHostname } from 'libs/util-functions/src/lib/hostname';
 
 import { feeUnitForPaymentType } from 'common-util/mechAnalytics/service-activity';
 import type { FeeUnit } from 'common-util/types';
@@ -97,15 +98,13 @@ export const getOwnMechName = (manifest: Pick<MechManifest, 'name'> | null): str
   return name && !isTemplateMechName(name) ? name : '';
 };
 
-// Bare lowercase hostname per the manifest spec: labels of lowercase
-// letters, digits and inner hyphens, at least one dot, no scheme, path,
-// port or trailing dot. The last label must not be all digits, which
-// keeps IPv4 literals out; IPv6 literals fail on the colons.
-const HOSTNAME_REGEX =
-  /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.[a-z0-9-]*[a-z][a-z0-9-]*$/;
+// Bare lowercase hostname per the manifest spec, with at least one dot. The
+// last label must not be all digits, which keeps IPv4 literals out; IPv6
+// literals fail on the colons.
+const ALPHABETIC_TLD = /\.[a-z0-9-]*[a-z][a-z0-9-]*$/;
 
 export const isValidOperatorDomain = (domain: unknown): domain is string =>
-  typeof domain === 'string' && HOSTNAME_REGEX.test(domain);
+  isHostname(domain) && ALPHABETIC_TLD.test(domain);
 
 export const getOperatorUrl = (domain: string): string => `https://${domain}`;
 
