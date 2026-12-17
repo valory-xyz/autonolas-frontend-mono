@@ -98,13 +98,11 @@ export const getOwnMechName = (manifest: Pick<MechManifest, 'name'> | null): str
   return name && !isTemplateMechName(name) ? name : '';
 };
 
-// Bare lowercase hostname per the manifest spec, with at least one dot. The
-// last label must not be all digits, which keeps IPv4 literals out; IPv6
-// literals fail on the colons.
-const ALPHABETIC_TLD = /\.[a-z0-9-]*[a-z][a-z0-9-]*$/;
+// Manifest spec: at least one dot and a non-numeric last label, which keeps IP literals out.
+const NON_NUMERIC_LAST_LABEL = /\.[a-z0-9-]*[a-z][a-z0-9-]*$/;
 
 export const isValidOperatorDomain = (domain: unknown): domain is string =>
-  isHostname(domain) && ALPHABETIC_TLD.test(domain);
+  isHostname(domain) && NON_NUMERIC_LAST_LABEL.test(domain);
 
 export const getOperatorUrl = (domain: string): string => `https://${domain}`;
 

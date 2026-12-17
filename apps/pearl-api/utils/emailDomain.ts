@@ -1,7 +1,7 @@
 import { resolve4, resolve6, resolveMx } from 'node:dns/promises';
 import { domainToASCII, domainToUnicode } from 'node:url';
 
-// Deep import: the util-functions barrel pulls ethers, wagmi and antd into this API app.
+// Deep import, never the barrel: see apps/pearl-api/CLAUDE.md "Key libs".
 import { isHostname } from 'libs/util-functions/src/lib/hostname';
 
 export const EMAIL_DOMAIN_LOOKUP_TIMEOUT_MS = 5_000;
