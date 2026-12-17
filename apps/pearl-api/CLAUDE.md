@@ -14,7 +14,7 @@ Guidance for working on the **Pearl API** app in this repo.
 
 - **Wallet / Auth**: **Web3Auth** (modal, login, swap-owner-session). Not WalletConnect for general dapp use; used for embedded auth/session.
 - **API routes**: Next.js `pages/api/` – Zendesk (create-ticket, upload-file), achievement (get-image, generate-image, get-data), geo (agent-eligibility), feedback (onboarding-survey, funding-request, replay-pending), web3auth (status).
-- **Key libs**: No shared Nx libs in project config; uses Next.js, Web3Auth, styled-components, and app-local `context/`, `hooks/`, `utils/`, `constants/`, `types/`.
+- **Key libs**: Next.js, Web3Auth, styled-components, and app-local `context/`, `hooks/`, `utils/`, `constants/`, `types/`. Shared Nx libs only by deep import of one file (e.g. `libs/util-functions/src/lib/hostname`), never a lib barrel: the `util-functions` barrel pulls ethers, wagmi and antd.
 
 ## Env / backends
 
@@ -54,7 +54,7 @@ Guidance for working on the **Pearl API** app in this repo.
 agents. Two code checks and two Vercel rules limit that.
 
 - **Mail-domain check.** After the field validation and before any Zendesk call,
-  `utils/emailDomain.ts` refuses, before any lookup, a domain that is not hostname-shaped or that
+  `utils/emailDomain.ts` refuses, before any lookup, a domain that is not hostname-shaped (`isHostname` in `libs/util-functions`, shared with marketplace) or that
   IDNA would turn into a different name (e.g. a zero-width space or a fullwidth full stop). It then
   resolves the domain: MX, falling back to A/AAAA. No record, a null MX, a DNS error, or no answer
   within `EMAIL_DOMAIN_LOOKUP_TIMEOUT_MS` (MX and fallback together) answers `400` with

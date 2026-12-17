@@ -1,6 +1,9 @@
 import { resolve4, resolve6, resolveMx } from 'node:dns/promises';
 import { domainToASCII, domainToUnicode } from 'node:url';
 
+// Deep import: the util-functions barrel pulls ethers, wagmi and antd into this API app.
+import { isHostname } from 'libs/util-functions/src/lib/hostname';
+
 export const EMAIL_DOMAIN_LOOKUP_TIMEOUT_MS = 5_000;
 
 /** Lookup outcomes that mean "the name has no record of this type", as opposed to a DNS failure. */
@@ -9,10 +12,6 @@ const NO_RECORD_CODES = new Set(['ENODATA', 'ENOTFOUND']);
 const errorCode = (error: unknown) => (error as NodeJS.ErrnoException | undefined)?.code ?? '';
 
 const isNoRecordError = (error: unknown) => NO_RECORD_CODES.has(errorCode(error));
-
-/** RFC 1123: labels of 1–63 letters, digits or inner `-`, at most 253 characters in all. */
-const HOSTNAME_PATTERN =
-  /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
 
 const hasAddressRecord = async (domain: string) => {
   const lookups = await Promise.allSettled([resolve4(domain), resolve6(domain)]);
@@ -57,7 +56,7 @@ export const emailDomain = (email: unknown) => {
   const domain = domainToASCII(raw);
   // IDNA drops or folds some characters: refuse unless the checked name is the one Zendesk gets.
   if (domain !== raw && domainToUnicode(domain) !== raw.normalize('NFC')) return '';
-  return HOSTNAME_PATTERN.test(domain) ? domain : '';
+  return isHostname(domain) ? domain : '';
 };
 
 /** Fails closed: a malformed address, a DNS error or no answer within `timeoutMs` all answer false. */
