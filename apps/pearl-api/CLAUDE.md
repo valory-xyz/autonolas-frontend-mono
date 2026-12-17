@@ -14,7 +14,7 @@ Guidance for working on the **Pearl API** app in this repo.
 
 - **Wallet / Auth**: **Web3Auth** (modal, login, swap-owner-session). Not WalletConnect for general dapp use; used for embedded auth/session.
 - **API routes**: Next.js `pages/api/` – Zendesk (create-ticket, upload-file), achievement (get-image, generate-image, get-data), geo (agent-eligibility), feedback (onboarding-survey, funding-request, replay-pending), web3auth (status).
-- **Key libs**: No shared Nx libs in project config; uses Next.js, Web3Auth, styled-components, and app-local `context/`, `hooks/`, `utils/`, `constants/`, `types/`.
+- **Key libs**: Next.js, Web3Auth, styled-components, and app-local `context/`, `hooks/`, `utils/`, `constants/`, `types/`. Shared Nx libs only by deep import of one file (e.g. `libs/util-functions/src/lib/hostname`), never a lib barrel: the `util-functions` barrel pulls ethers, wagmi and antd.
 
 ## Env / backends
 
@@ -47,6 +47,43 @@ Guidance for working on the **Pearl API** app in this repo.
 - Build: `yarn nx run pearl-api:build`
 - Test: `yarn nx test pearl-api`
 - Lint: `yarn nx lint pearl-api`
+
+## Support tickets
+
+`POST /api/zendesk/create-ticket` is public, so anyone can put a ticket in front of PSA's support
+agents. Two code checks and two Vercel rules limit that.
+
+- **Mail-domain check.** After the field validation and before any Zendesk call,
+  `utils/emailDomain.ts` refuses, before any lookup, a domain that is not hostname-shaped (`isHostname` in `libs/util-functions`, shared with marketplace) or that
+  IDNA would turn into a different name (e.g. a zero-width space or a fullwidth full stop). It then
+  resolves the domain: MX, falling back to A/AAAA. No record, a null MX, a DNS error, or no answer
+  within `EMAIL_DOMAIN_LOOKUP_TIMEOUT_MS` (MX and fallback together) answers `400` with
+  `Email domain cannot receive mail`, as does a refused name. It fails closed on purpose. Only the domain is ever logged.
+- **Tags are fixed.** Every ticket gets exactly `ZENDESK_TICKET_TAGS`. The request's `tags` field
+  is still accepted, so older Pearl builds keep working, but ignored.
+
+**Configure in the Vercel dashboard** (not in this repo; needs the Enterprise plan). From Vercel's [WAF Rate Limiting](https://vercel.com/docs/vercel-firewall/vercel-waf/rate-limiting)
+docs, for the `pearl-api` project:
+
+1. Open the `pearl-api` project in the Vercel dashboard, then **Firewall** in the sidebar.
+2. Select **Configure** (top right), then **+ New Rule**.
+3. Name it `pearl-api create-ticket rate limit`.
+4. Under **Configure**, add the condition **Request Path** · **Equals** · `/api/zendesk/create-ticket`,
+   and the condition **Method** · **Equals** · `POST`, so CORS preflights are not counted.
+5. For **Then**, select **Rate Limit**; on the first rate-limit rule, review the **Rate Limiting
+   Pricing** dialog and select **Continue**.
+6. Select **Fixed Window**; set **Time Window** to 1 hour and **Request Limit** to `5`.
+7. Select the key **IP**.
+8. Keep the action **Too Many Requests (429)**.
+9. Select **Save Rule**.
+10. Repeat steps 2–9 for `pearl-api upload-file rate limit`: path `/api/zendesk/upload-file`,
+    1 hour, limit `25`.
+11. Delete the existing `block-zendesk-spam` rule.
+12. Select **Review Changes**, check the three changes, then **Publish**.
+13. Check: on the Firewall overview, pick each rule in the traffic grouping drop-down and confirm
+    it matches requests to its path.
+
+Counters are per region, so one IP sending from several regions can exceed a limit.
 
 ## Achievements (winning cards)
 

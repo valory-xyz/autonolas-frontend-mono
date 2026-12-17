@@ -2,6 +2,7 @@ import {
   ZENDESK_CONFIG,
   ZENDESK_DESCRIPTION_MAX_CHARS,
   ZENDESK_SUBJECT_MAX_CHARS,
+  ZENDESK_TICKET_TAGS,
 } from '../constants';
 
 export const getZendeskRequestHeaders = (contentType: string = 'application/json') => {
@@ -25,7 +26,6 @@ type GenerateZendeskTicketInfoParams = {
   subject: string;
   description: string;
   uploadTokens?: string[];
-  tags?: string[];
 };
 
 export const generateZendeskTicketInfo = ({
@@ -33,7 +33,6 @@ export const generateZendeskTicketInfo = ({
   subject,
   description,
   uploadTokens,
-  tags,
 }: GenerateZendeskTicketInfoParams) => {
   return {
     ticket: {
@@ -47,7 +46,7 @@ export const generateZendeskTicketInfo = ({
         name: email ? email.split('@')[0] : undefined,
       },
       priority: 'normal',
-      tags,
+      tags: [...ZENDESK_TICKET_TAGS],
     },
   };
 };
