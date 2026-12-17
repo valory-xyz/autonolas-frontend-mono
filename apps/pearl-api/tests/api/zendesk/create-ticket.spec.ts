@@ -4,6 +4,7 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
 
 import handler from '../../../pages/api/zendesk/create-ticket';
+import { emailDomainReceivesMail } from '../../../utils/emailDomain';
 import { createRes } from '../helpers';
 
 jest.mock('../../../utils', () => ({
@@ -12,6 +13,12 @@ jest.mock('../../../utils', () => ({
   getZendeskRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
 }));
 
+jest.mock('../../../utils/emailDomain', () => ({
+  ...jest.requireActual('../../../utils/emailDomain'),
+  emailDomainReceivesMail: jest.fn(),
+}));
+
+const receivesMail = emailDomainReceivesMail as jest.MockedFunction<typeof emailDomainReceivesMail>;
 const fetchMock = jest.fn();
 
 const call = async (body: Record<string, unknown>) => {
@@ -35,6 +42,8 @@ describe('POST /api/zendesk/create-ticket', () => {
     fetchMock.mockReset();
     fetchMock.mockResolvedValue({ ok: true, json: async () => ({ ticket: { id: 1 } }) });
     global.fetch = fetchMock as unknown as typeof fetch;
+    receivesMail.mockReset();
+    receivesMail.mockResolvedValue(true);
   });
 
   it('creates a ticket with a subject of exactly 100 and a description of exactly 2,000 characters', async () => {
@@ -111,4 +120,56 @@ describe('POST /api/zendesk/create-ticket', () => {
     });
     expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  it('refuses an email whose domain cannot receive mail without calling Zendesk', async () => {
+    receivesMail.mockResolvedValue(false);
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    try {
+      const res = await call(ticket({ email: 'someone@nope.invalid' }));
+
+      expect(res.statusCode).toBe(400);
+      expect(res.body).toEqual({
+        error: 'Bad request',
+        message: 'Email domain cannot receive mail',
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(receivesMail).toHaveBeenCalledWith('someone@nope.invalid');
+      expect(warn).toHaveBeenCalledWith(expect.any(String), 'nope.invalid');
+      expect(JSON.stringify(warn.mock.calls)).not.toContain('someone@');
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('logs a placeholder, not the address, when the domain is not a hostname', async () => {
+    receivesMail.mockResolvedValue(false);
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    try {
+      const res = await call(ticket({ email: 'someone@exa mple.com' }));
+
+      expect(res.statusCode).toBe(400);
+      expect(warn).toHaveBeenCalledWith(expect.any(String), '(not a hostname)');
+      expect(JSON.stringify(warn.mock.calls)).not.toContain('someone');
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('checks the domain only after the field validation', async () => {
+    await call(ticket({ subject: 's'.repeat(101) }));
+
+    expect(receivesMail).not.toHaveBeenCalled();
+  });
+
+  it.each([[['cs_person_requested']], [undefined]])(
+    'sends exactly the fixed tags when the request carries tags %p',
+    async (tags) => {
+      await call(ticket({ tags }));
+
+      const sent = JSON.parse(fetchMock.mock.calls[0][1].body);
+      expect(sent.ticket.tags).toEqual(['pearl', 'support', 'pearl-api']);
+    },
+  );
 });
