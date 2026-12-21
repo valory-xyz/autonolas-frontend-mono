@@ -47,19 +47,28 @@ describe('/web3auth/login', () => {
     setAncestorOrigins(undefined);
   });
 
-  it('posts the address only to the localhost origin of the Pearl window that embeds it', async () => {
-    setAncestorOrigins(['http://localhost:3000']);
-    render(<LoginPage web3AuthEnabled />);
+  it.each(['http://localhost:3000', 'http://127.0.0.1:3000'])(
+    'posts the address only to the origin of the Pearl window that embeds it (%s)',
+    async (origin) => {
+      setAncestorOrigins([origin]);
+      render(<LoginPage web3AuthEnabled />);
 
-    await waitFor(() => expect(authSuccessCalls(postMessage)).toHaveLength(1));
-    expect(authSuccessCalls(postMessage)[0]).toEqual([
-      { event_id: 'WEB3AUTH_AUTH_SUCCESS', address: ADDRESS },
-      'http://localhost:3000',
-    ]);
-  });
+      await waitFor(() => expect(authSuccessCalls(postMessage)).toHaveLength(1));
+      expect(authSuccessCalls(postMessage)[0]).toEqual([
+        { event_id: 'WEB3AUTH_AUTH_SUCCESS', address: ADDRESS },
+        origin,
+      ]);
+    },
+  );
 
   it.each([
     ['a non-localhost parent', ['https://example.com']],
+    ['an https localhost parent', ['https://localhost:3000']],
+    ['a parent whose host is not exactly localhost', ['http://localhost.example.com']],
+    [
+      'a non-localhost parent inside a localhost window',
+      ['https://example.com', 'http://localhost:3000'],
+    ],
     ['no parent origin', undefined],
   ])('does not post the address to %s', async (_, origins) => {
     const consoleError = jest.spyOn(console, 'error').mockImplementation(() => undefined);
