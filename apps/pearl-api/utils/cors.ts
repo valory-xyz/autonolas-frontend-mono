@@ -1,6 +1,6 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
 
-export type LocalhostOrigin = `http://localhost:${string}` | `http://127.0.0.1:${string}`;
+type LocalhostOrigin = `http://localhost:${string}` | `http://127.0.0.1:${string}`;
 
 export const isLocalhostOrigin = (origin: string | undefined): origin is LocalhostOrigin => {
   if (!origin) return false;
