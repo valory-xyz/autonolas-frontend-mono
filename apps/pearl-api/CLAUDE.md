@@ -24,7 +24,7 @@ Guidance for working on the **Pearl API** app in this repo.
 - **CORS**: no env var. `utils/cors.ts` hardcodes an allowlist of `http://localhost:*` and
   `http://127.0.0.1:*` origins, which is what lets Pearl's Electron renderer call these routes.
   `/web3auth/login` posts the signed-in address only to an embedding window whose origin passes
-  the same check (`utils/parentOrigin.ts`), never to `'*'`.
+  the same check (`isLocalhostOrigin` in `utils/cors.ts`), never to `'*'`.
 - **Zendesk**: `ZENDESK_SUBDOMAIN`, `ZENDESK_API_TOKEN`, `ZENDESK_API_EMAIL` (see root `.env.example`)
 - **Achievements Blob store** (public): `BLOB_READ_WRITE_TOKEN`, resolved by the SDK from the
   environment.
