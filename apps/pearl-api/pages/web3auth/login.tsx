@@ -77,7 +77,10 @@ const Web3AuthModal = () => {
 
         const parentOrigin = getPearlParentOrigin(window.location.ancestorOrigins);
         if (!parentOrigin) {
-          console.error('Not posting the address: the embedding window is not Pearl');
+          console.error(
+            'Not posting the address: embedding origin not allowed',
+            window.location.ancestorOrigins?.[0] ?? '(none)',
+          );
           return;
         }
 

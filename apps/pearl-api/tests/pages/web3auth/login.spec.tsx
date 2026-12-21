@@ -62,11 +62,17 @@ describe('/web3auth/login', () => {
     ['a non-localhost parent', ['https://example.com']],
     ['no parent origin', undefined],
   ])('does not post the address to %s', async (_, origins) => {
+    const consoleError = jest.spyOn(console, 'error').mockImplementation(() => undefined);
     setAncestorOrigins(origins);
     render(<LoginPage web3AuthEnabled />);
 
-    await waitFor(() => expect(mockRequest).toHaveBeenCalled());
-    await Promise.resolve();
+    await waitFor(() =>
+      expect(consoleError).toHaveBeenCalledWith(
+        'Not posting the address: embedding origin not allowed',
+        origins?.[0] ?? '(none)',
+      ),
+    );
     expect(authSuccessCalls(postMessage)).toHaveLength(0);
+    consoleError.mockRestore();
   });
 });
