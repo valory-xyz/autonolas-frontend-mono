@@ -65,6 +65,7 @@ describe('/web3auth/login', () => {
     ['a non-localhost parent', ['https://example.com']],
     ['an https localhost parent', ['https://localhost:3000']],
     ['a parent whose host is not exactly localhost', ['http://localhost.example.com']],
+    ['a parent whose host is not exactly 127.0.0.1', ['http://127.0.0.1.example.com']],
     [
       'a non-localhost parent inside a localhost window',
       ['https://example.com', 'http://localhost:3000'],
