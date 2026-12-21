@@ -1,6 +1,6 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
 
-const isLocalhostOrigin = (origin: string | undefined): boolean => {
+export const isLocalhostOrigin = (origin: string | undefined): origin is string => {
   if (!origin) return false;
   return origin.startsWith('http://localhost:') || origin.startsWith('http://127.0.0.1:');
 };
