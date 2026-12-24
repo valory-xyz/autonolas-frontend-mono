@@ -45,6 +45,24 @@
       "reason": "No patched release exists as of 2026-11-18: the advisory affects <=4.0.7, including this tree's 2.3.2 resolution, and upstream's latest tag is 4.0.7. Reaches production dependencies via Nx/build and file-watching tools and wallet SDK storage helpers (unstorage). The ReDoS requires attacker-controlled extglob patterns; first-party app code does not call picomatch/micromatch or expose glob-pattern input. Temporary exception while a supported upstream fix is unavailable; reassess on a patched release or changes to pattern reachability.",
       "added": "2026-11-18",
       "review": "2026-12-18"
+    },
+    {
+      "id": 1254456,
+      "ghsa": "GHSA-42h4-gpjh-8xhf",
+      "package": "domutils",
+      "severity": "high",
+      "reason": "domutils 3.1.0 is build tooling pulled into the production tree only through @nx/next and @nx/react > @svgr/webpack > @svgr/plugin-svgo > svgo > css-select; it is not executed by served apps, and svgo does not call the affected function. The patched release 4.1.0 is a major version ahead and ESM-only, while css-select 5 requires domutils ^3 and the latest svgo (4.1.0) still uses css-select 6, which also requires domutils ^3. Reassess when svgo moves to css-select 7 or with the Nx migration.",
+      "added": "2026-12-24",
+      "review": "2027-03-24"
+    },
+    {
+      "id": 1254538,
+      "ghsa": "GHSA-67qx-9g9r-35qr",
+      "package": "domutils",
+      "severity": "high",
+      "reason": "domutils 3.1.0 is build tooling pulled into the production tree only through @nx/next and @nx/react > @svgr/webpack > @svgr/plugin-svgo > svgo > css-select; it is not executed by served apps, and svgo does not call the affected function. The patched release 4.1.0 is a major version ahead and ESM-only, while css-select 5 requires domutils ^3 and the latest svgo (4.1.0) still uses css-select 6, which also requires domutils ^3. Reassess when svgo moves to css-select 7 or with the Nx migration.",
+      "added": "2026-12-24",
+      "review": "2027-03-24"
     }
   ]
 }
