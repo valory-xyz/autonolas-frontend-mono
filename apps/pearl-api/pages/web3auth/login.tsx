@@ -8,6 +8,7 @@ import { Web3AuthProvider } from 'context/Web3AuthProvider';
 import { WEB3AUTH_LOGIN_EVENTS } from 'constants/web3auth';
 import { useReconnectWeb3Auth } from 'hooks/useReconnectWeb3Auth';
 import type { Web3AuthPageProps } from 'types/web3auth';
+import { isLocalhostOrigin } from 'utils/cors';
 import { getWeb3AuthPageProps } from 'utils/web3authFlag';
 
 import { InitErrorAlert, Loading, Web3AuthDisabled } from '../../components/web3auth';
@@ -74,13 +75,22 @@ const Web3AuthModal = () => {
         isAddressUpdated.current = true;
         disconnect();
 
-        // Post message to the parent window with the connected address
+        // ancestorOrigins, not the referrer: Web3Auth's redirects inside the frame replace the referrer.
+        const parentOrigin = window.location.ancestorOrigins?.[0];
+        if (!isLocalhostOrigin(parentOrigin)) {
+          console.error(
+            'Not posting the address: embedding origin not allowed',
+            parentOrigin ?? '(none)',
+          );
+          return;
+        }
+
         window.parent.postMessage(
           {
             event_id: Events.WEB3AUTH_AUTH_SUCCESS,
             address: accounts[0],
           },
-          '*',
+          parentOrigin,
         );
       } catch (error) {
         console.error('Error getting address:', error);
