@@ -52,13 +52,27 @@ export const sanitizeMetaText = (text: string | null | undefined, maxLength = 30
   return sanitized;
 };
 
+const SITE_ORIGIN = 'https://marketplace.olas.network';
+
+const parseUrl = (url: string, base?: string): URL | null => {
+  try {
+    return new URL(url, base);
+  } catch {
+    return null;
+  }
+};
+
+/** True for a path that resolves to this site's own origin. */
+const isSitePath = (url: string): boolean =>
+  url.startsWith('/') && parseUrl(url, SITE_ORIGIN)?.origin === SITE_ORIGIN;
+
 /** Allowed image URL hosts when reading (must match IpfsHashGenerationModal upload list). */
 const isAllowedImageUrl = (url: string): boolean => {
-  if (url.startsWith('/') || url.startsWith('ipfs://')) return true;
   if (url.startsWith(GATEWAY_URL)) return true;
   if (url.startsWith('https://gateway.pinata.cloud/')) return true;
-  if (url.includes('.arweave.net')) return true;
-  return false;
+
+  const parsed = parseUrl(url);
+  return parsed?.protocol === 'https:' && parsed.hostname.endsWith('.arweave.net');
 };
 
 /**
@@ -68,7 +82,7 @@ const isAllowedImageUrl = (url: string): boolean => {
 export const validateMetaImageUrl = (imageUrl: string | null | undefined): string | null => {
   if (!imageUrl) return null;
 
-  if (imageUrl.startsWith('/')) {
+  if (isSitePath(imageUrl)) {
     return imageUrl;
   }
 

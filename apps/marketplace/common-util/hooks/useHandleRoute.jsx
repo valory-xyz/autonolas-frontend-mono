@@ -14,10 +14,10 @@ import {
   isPageWithSolana,
 } from '../functions';
 
-const isValidNetworkName = (name) => {
-  const isValid = ALL_SUPPORTED_CHAINS.some((e) => toLower(e.networkName) === toLower(name));
-  return isValid;
-};
+const getSupportedNetworkName = (name) =>
+  ALL_SUPPORTED_CHAINS.find((e) => toLower(e.networkName) === toLower(name))?.networkName;
+
+const isValidNetworkName = (name) => !!getSupportedNetworkName(name);
 
 /**
  * Hook to handle the routing
@@ -130,9 +130,8 @@ export const useHandleRoute = () => {
   }, [path, networkNameFromUrl, isL1Network]);
 
   const onHomeClick = () => {
-    const isSvm =
-      networkNameFromUrl === SOLANA_CHAIN_NAMES.DEVNET ||
-      networkNameFromUrl === SOLANA_CHAIN_NAMES.MAINNET;
+    const networkName = getSupportedNetworkName(networkNameFromUrl);
+    const isSvm = networkName === SOLANA_CHAIN_NAMES.MAINNET;
 
     const getListName = () => {
       if (isSvm) return 'ai-agents';
@@ -140,8 +139,8 @@ export const useHandleRoute = () => {
       return 'ai-agents';
     };
 
-    if (networkNameFromUrl) {
-      router.push(`/${networkNameFromUrl}/${getListName()}`);
+    if (networkName) {
+      router.push(`/${networkName}/${getListName()}`);
     } else {
       router.push('/ethereum/components');
     }
