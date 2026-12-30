@@ -1,5 +1,5 @@
 import { useRouter } from 'next/router';
-import { useCallback, useEffect } from 'react';
+import { useEffect } from 'react';
 
 import { PAGES_TO_LOAD_WITH_CHAIN_ID } from 'common-util/config/supportedChains';
 import { URL } from 'common-util/constants/urls';
@@ -107,14 +107,4 @@ export const useHandleRoute = () => {
       return;
     }
   }, [path, networkNameFromUrl, router]);
-
-  const onHomeClick = useCallback(() => {
-    if (networkNameFromUrl) {
-      router.push(`/${networkNameFromUrl}/${URL.myStakingContracts}`);
-    } else {
-      router.push(`/ethereum/${URL.myStakingContracts}`);
-    }
-  }, [networkNameFromUrl, router]);
-
-  return { onHomeClick };
 };
