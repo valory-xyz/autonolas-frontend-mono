@@ -16,15 +16,22 @@ type ErrorResponse = {
   message?: string;
 };
 
-const PRODUCTION_ALLOWED_HOSTS = ['pearl-api.olas.network'];
+const PRODUCTION_HOST = 'pearl-api.olas.network';
+const DEVELOPMENT_PORT = 3010;
 
 const isAllowedHost = (host: string): boolean => {
   if (process.env.NODE_ENV === 'development' && host.startsWith('localhost')) return true;
   if (process.env.VERCEL_ENV === 'preview' && host.endsWith('autonolas.vercel.app')) return true;
-  if (process.env.VERCEL_ENV === 'production' && PRODUCTION_ALLOWED_HOSTS.includes(host))
-    return true;
+  if (process.env.VERCEL_ENV === 'production' && host === PRODUCTION_HOST) return true;
 
   return false;
+};
+
+/** The origin comes from the deployment, never from request headers. */
+const getDeploymentOrigin = (): string => {
+  if (process.env.VERCEL_ENV === 'production') return `https://${PRODUCTION_HOST}`;
+  if (process.env.VERCEL_ENV === 'preview') return `https://${process.env.VERCEL_URL}`;
+  return `http://localhost:${process.env.PORT || DEVELOPMENT_PORT}`;
 };
 
 const getOrigin = (req: NextApiRequest): string => {
@@ -32,8 +39,7 @@ const getOrigin = (req: NextApiRequest): string => {
 
   if (!host || !isAllowedHost(host)) throw new Error('Invalid host');
 
-  const protocol = req.headers['x-forwarded-proto'] || 'http';
-  return `${protocol}://${host}`;
+  return getDeploymentOrigin();
 };
 
 export default async function handler(
